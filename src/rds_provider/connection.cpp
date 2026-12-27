@@ -383,7 +383,11 @@ namespace vibepollo::rds {
   HRESULT Connection::SetErrorInfo(const ULONG error) noexcept {
     return guarded(L"SetErrorInfo", [&]() {
       log(L"error {}", error);
-      send_error(wire::ErrorStage::SetErrorInfo, error);
+      // Windows also calls this with zero, for example when a sign-in moves the connection to
+      // the user's existing session.
+      if (error) {
+        send_error(wire::ErrorStage::SetErrorInfo, error);
+      }
       return S_OK;
     });
   }

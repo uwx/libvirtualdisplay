@@ -164,6 +164,7 @@ jobs:
       - name: Configure
         run: >
           cmake -S . -B build-driver -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
           -DBUILD_TESTS=OFF
           -DBUILD_SUNSHINE_VIRTUAL_DISPLAY_DRIVER=ON
           -DLIBVIRTUALDISPLAY_ENABLE_FRAME_TRANSPORT=ON

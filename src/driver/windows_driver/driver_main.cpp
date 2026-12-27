@@ -3502,6 +3502,16 @@ namespace {
     }
 
   private:
+    // Defined before its callers: MSVC 14.52 deduces the type only from here on.
+    auto find_current_monitor_locked(const std::uint64_t display_id, const IDDCX_MONITOR monitor) {
+      const auto record = monitors_.find(display_id);
+      if (record == monitors_.end() || record->second.monitor != monitor) {
+        return monitors_.end();
+      }
+
+      return record;
+    }
+
     NTSTATUS setup_hardware_cursor(IDDCX_MONITOR monitor) {
       if (!monitor) {
         return STATUS_INVALID_PARAMETER;
@@ -3553,15 +3563,6 @@ namespace {
       if (processor) {
         stop_cursor_processor(processor);
       }
-    }
-
-    auto find_current_monitor_locked(const std::uint64_t display_id, const IDDCX_MONITOR monitor) {
-      const auto record = monitors_.find(display_id);
-      if (record == monitors_.end() || record->second.monitor != monitor) {
-        return monitors_.end();
-      }
-
-      return record;
     }
 
     void finish_assign_callback(const std::uint64_t display_id, const IDDCX_MONITOR monitor) {
