@@ -1,7 +1,10 @@
 #include "virtual_display/driver/device_identity.h"
 
+#include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace virtual_display::driver {
@@ -145,6 +148,34 @@ namespace virtual_display::driver {
     // (A;;GA;;;SY)   -> allow GENERIC_ALL to LocalSystem
     // (A;;GA;;;<sid>)-> allow GENERIC_ALL to the broker service
     return "D:P(A;;GA;;;SY)(A;;GA;;;" + derive_service_sid(kBrokerServiceName) + ")";
+  }
+
+  std::string remote_session_security_descriptor() {
+    return "D:P(A;;GA;;;SY)(A;;GA;;;NS)(A;;GA;;;LS)";
+  }
+
+  std::optional<std::uint32_t> remote_session_id_from_device_path(const std::wstring_view path) {
+    constexpr std::wstring_view marker = L"sessionid_";
+    const auto lower = [](const wchar_t ch) {
+      return ch >= L'A' && ch <= L'Z' ? static_cast<wchar_t>(ch - L'A' + L'a') : ch;
+    };
+    const auto found = std::search(
+      path.begin(), path.end(), marker.begin(), marker.end(),
+      [&](const wchar_t left, const wchar_t right) { return lower(left) == right; }
+    );
+    if (found == path.end()) {
+      return std::nullopt;
+    }
+    std::uint64_t value {};
+    auto digit = found + static_cast<std::ptrdiff_t>(marker.size());
+    const auto first_digit = digit;
+    for (; digit != path.end() && *digit >= L'0' && *digit <= L'9'; ++digit) {
+      value = value * 10u + static_cast<std::uint64_t>(*digit - L'0');
+      if (value > (std::numeric_limits<std::uint32_t>::max)()) {
+        return std::nullopt;
+      }
+    }
+    return digit == first_digit ? std::nullopt : std::optional {static_cast<std::uint32_t>(value)};
   }
 
   std::string protocol_version_string() {

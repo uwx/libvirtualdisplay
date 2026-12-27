@@ -58,6 +58,7 @@ TEST(VirtualDisplayProbeContract, PlansProbeCommandArgcBoundsAndExecutionStage) 
 
   constexpr std::array kPlans {
     ExpectedPlan {"--diagnose", 2, 2, vdd::ProbeCommandExecutionStage::NoControlDevice},
+    ExpectedPlan {"--rds-smoke", 5, 5, vdd::ProbeCommandExecutionStage::NoControlDevice},
     ExpectedPlan {"--apply-extended-topology", 2, 2, vdd::ProbeCommandExecutionStage::ActiveSessionBeforeControlDevice},
     ExpectedPlan {"--query-color-profiles", 2, 2, vdd::ProbeCommandExecutionStage::ActiveSessionBeforeControlDevice},
     ExpectedPlan {"--associate-color-profile", 5, (std::numeric_limits<int>::max)(), vdd::ProbeCommandExecutionStage::ActiveSessionBeforeControlDevice},

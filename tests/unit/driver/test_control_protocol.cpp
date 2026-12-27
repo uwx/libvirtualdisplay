@@ -106,7 +106,7 @@ TEST(VirtualDisplayDriverControlProtocol, ProtocolVersionStringFormatsConstants)
   // Behavioral replacement for the test that scraped README.md for the version prose: it
   // asserts the formatter that is the single source of truth for the dotted version, rather
   // than that a string happens to appear in a checked-in document.
-  EXPECT_EQ(vdd::protocol_version_string(), "3.8.0");
+  EXPECT_EQ(vdd::protocol_version_string(), "3.9.0");
 }
 
 TEST(VirtualDisplayDriverControlProtocol, WindowsGuidAdapterPreservesProtocolGuid) {
@@ -131,6 +131,23 @@ TEST(VirtualDisplayDriverDeviceIdentity, FormatsControlInterfaceGuidAsInfBraceSt
     ),
     "{01020304-0506-0708-090a-0b0c0d0e0f10}"
   );
+}
+
+TEST(VirtualDisplayDriverDeviceIdentity, RemoteSessionDevicesAreInvisibleToConsoleClients) {
+  EXPECT_NE(vdd::kRemoteSessionInterfaceGuid, vdd::kDeviceInterfaceGuid);
+}
+
+TEST(VirtualDisplayDriverDeviceIdentity, ReadsDecimalSessionIdFromRemoteDevicePath) {
+  EXPECT_EQ(
+    vdd::remote_session_id_from_device_path(
+      LR"(\\?\SWD#RemoteDisplayEnum#SunshineRemoteDisplay&SessionId_0012#{b7f1c2de-4a63-4c0e-9d57-2f6a81e0c394})"
+    ),
+    12u
+  );
+  EXPECT_EQ(vdd::remote_session_id_from_device_path(LR"(\\?\swd#remotedisplayenum#x&sessionid_12345#{y})"), 12345u);
+  EXPECT_FALSE(vdd::remote_session_id_from_device_path(LR"(\\?\root#display#0000#{y})"));
+  EXPECT_FALSE(vdd::remote_session_id_from_device_path(L"x&SessionId_#{y}"));
+  EXPECT_FALSE(vdd::remote_session_id_from_device_path(L"x&SessionId_4294967296"));
 }
 
 TEST(VirtualDisplayDriverDeviceIdentity, DerivesBrokerServiceSidFromServiceName) {

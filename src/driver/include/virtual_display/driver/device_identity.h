@@ -2,6 +2,8 @@
 
 #include "virtual_display/driver/control_protocol.h"
 
+#include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -46,6 +48,18 @@ namespace virtual_display::driver {
     "broker service name must be identical in narrow and wide forms"
   );
 
+  // Hardware ID the remote desktop stack is told to load. Windows creates the device as
+  // SWD\RemoteDisplayEnum\<hardware id>&SessionId_<decimal id>; it is never root-enumerated.
+  inline constexpr std::string_view kRemoteSessionHardwareId = "SunshineRemoteDisplay";
+  inline constexpr std::wstring_view kRemoteSessionHardwareIdW = L"SunshineRemoteDisplay";
+  static_assert(
+    detail::same_ascii(kRemoteSessionHardwareId, kRemoteSessionHardwareIdW),
+    "remote session hardware ID must be identical in narrow and wide forms"
+  );
+
+  // Session ID encoded in a remote-session device instance or interface path, or nullopt.
+  std::optional<std::uint32_t> remote_session_id_from_device_path(std::wstring_view path);
+
   // The per-service SID that Windows assigns to a service of the given name. Service SIDs
   // are "S-1-5-80-" followed by the five little-endian 32-bit words of the SHA-1 digest of
   // the upper-cased, UTF-16LE service name. This reproduces Windows' own derivation, so the
@@ -57,6 +71,10 @@ namespace virtual_display::driver {
   // is protected (no inherited ACEs), e.g.
   // "D:P(A;;GA;;;SY)(A;;GA;;;S-1-5-80-2333729190-1599198784-3320592948-2337414441-3098439965)".
   std::string control_interface_security_descriptor();
+
+  // SDDL for the per-session device: LocalSystem (the host), NETWORK SERVICE (TermService)
+  // and LOCAL SERVICE (WUDFHost).
+  std::string remote_session_security_descriptor();
 
   // The control protocol version as documented prose, e.g. "3.5.0", from the
   // kProtocolVersion* constants.

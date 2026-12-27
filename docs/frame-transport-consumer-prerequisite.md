@@ -1,28 +1,23 @@
 # Frame transport caller and importer implementation
 
-This records the opt-in #626 host and driver source implementation. In the
-default build `QueryFrameTransportCapabilities` reports zero. With the explicit
-native producer option enabled, target query, WDF register/clear and the IddCx
-producer are connected. The host adapter is behind a separate default-off
-option. No signed payload or release lock is changed; native qualification
-remains open.
+This records the #626 host and driver source implementation. With the native
+producer option enabled, the Windows default, target query, WDF register/clear
+and the IddCx producer are connected. Without it
+`QueryFrameTransportCapabilities` reports zero.
 
 ## Wire and ownership
 
 The independently versioned layouts are 176-byte registration, 48-byte reply,
-104-byte clear and one 4096-byte metadata page. All handle values are 64-bit
-source-process values. There is no PID in the payload. Six source handles remain
-host-owned. Native import duplicates from an OS-authenticated requestor process
-into the receiving process and owns only those duplicates. Partial failure uses
-RAII. An acknowledgment reports generation, with no ownership adoption transfer.
+104-byte clear, an 80-byte target reply and one 4096-byte metadata page. Handle
+values are 64-bit values in the driver process's table: the target reply names
+that process, and the host duplicates its six handles into it before
+registering. The driver owns those duplicates from the moment a well-formed
+request arrives and closes them on every failure. The host keeps its originals
+and never closes the duplicates after issuing the request.
 
-A native adapter must obtain identity from the WDF request, not an IOCTL PID,
-device opener PID or forwarded pipe payload. The portable peer is PID plus
-creation time; tests treat it as already authenticated. The native helper checks
-creation time again while retaining the process handle through duplication.
-WDF identity capture/process-exit/PID-reuse and UMDF access to the SYSTEM host
-must still be qualified. Broker forwarding of handle-bearing requests is
-unsupported.
+The requestor PID comes from the WDF request and only tells consumers apart.
+Authorization is the device interface ACL plus the display's owner capability.
+Broker forwarding of handle-bearing requests is unsupported.
 
 The server checks the live capability-protected owner/display generation before
 import. An authenticated process binds the current lease; changing process
@@ -73,12 +68,10 @@ This adapter has not compiled or executed on Windows in this workspace.
 Cancellation clear is best effort: a busy unresolved endpoint may reject it,
 so lease reaping remains mandatory and no immediate native revocation is claimed.
 
-## Qualification required before enabling or shipping the opt-in path
+## Qualification required
 
-1. Compile the host/driver with the real MSVC SDK/WDK, including all new native
-   translation units. Verify WDF requestor identity and UMDF process rights or
-   redesign the authenticated duplication path. Prove process-exit/PID-reuse and
-   impersonation/cancellation behavior rather than trusting portable peer data.
+1. Verify on a real driver that the SYSTEM host may duplicate into WUDFHost, and
+   that the driver's handle count is stable across failed registrations.
 2. Verify request identity, bounded control dispatch, reaping, swapchain assign/
    unassign, departure, mode/adapter changes, reset and device loss in native
    runs. Prove retained GPU generations remain bounded under churn.
@@ -92,7 +85,6 @@ so lease reaping remains mandatory and no immediate native revocation is claimed
 
 Primary references:
 - [WDF requestor PID](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdfrequest/nf-wdfrequest-wdfrequestgetrequestorprocessid)
-- [UMDF request impersonation](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdfrequest/nf-wdfrequest-wdfrequestimpersonate)
 - [DuplicateHandle source/target ownership](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-duplicatehandle)
 - [CompareObjectHandles](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-compareobjecthandles)
 - [Keyed mutex return values](https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgikeyedmutex-acquiresync)

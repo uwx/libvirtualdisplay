@@ -5,7 +5,8 @@
 namespace virtual_display::driver {
   // Experimental wire contract. The capability bit reports opt-in build
   // support; it does not imply live target readiness or Windows/WDK/GPU qualification.
-  inline constexpr std::uint32_t kFrameRingWireVersion = 1;
+  // Version 2: the consumer duplicates its handles into the producer process.
+  inline constexpr std::uint32_t kFrameRingWireVersion = 2;
   inline constexpr std::uint32_t kFrameRingMetadataBytes = 4096;
   inline constexpr std::uint32_t kIoctlRegisterFrameRing = ioctl_code(static_cast<IoctlFunction>(0x90f), IoctlAccess::ReadWrite);
   inline constexpr std::uint32_t kIoctlClearFrameRing = ioctl_code(static_cast<IoctlFunction>(0x910), IoctlAccess::ReadWrite);
@@ -35,6 +36,9 @@ namespace virtual_display::driver {
     AdapterLuid adapter_luid {};
     std::uint32_t format {};
     std::uint32_t color_space {};
+    // Process the consumer duplicates its six ring handles into before registering.
+    std::uint32_t driver_process_id {};
+    std::uint32_t reserved {};
   };
 
   struct FrameRingRegisterRequest {
@@ -53,8 +57,11 @@ namespace virtual_display::driver {
     std::uint32_t color_space {}; // P709 gamma 2.2 or linear scRGB, respectively
     std::uint32_t slot_count {kFrameRingSlotCount};
     std::uint32_t metadata_bytes {kFrameRingMetadataBytes};
-    // Values belong to the authenticated requestor's handle table. Never close
-    // these values locally, accept a payload PID, or use DUPLICATE_CLOSE_SOURCE.
+    // Values in the driver process's handle table, duplicated there by the consumer.
+    // The driver owns them once a request that passes valid_frame_ring_request()
+    // arrives and closes them on every failure. Only an identical replay of a
+    // request already seen transfers nothing. The consumer never closes them
+    // after issuing the IOCTL.
     std::array<std::uint64_t, kFrameRingSlotCount> texture_handles {};
     std::uint64_t metadata_handle {};
     std::uint64_t event_handle {};
@@ -102,7 +109,7 @@ namespace virtual_display::driver {
 
   static_assert(std::is_standard_layout_v<FrameRingRegisterRequest>);
   static_assert(sizeof(FrameTransportTargetRequest) == 72);
-  static_assert(sizeof(FrameTransportTarget) == 72);
+  static_assert(sizeof(FrameTransportTarget) == 80);
   static_assert(sizeof(FrameRingRegisterRequest) == 176);
   static_assert(offsetof(FrameRingRegisterRequest, texture_handles) == 120);
   static_assert(sizeof(FrameRingReply) == 48);

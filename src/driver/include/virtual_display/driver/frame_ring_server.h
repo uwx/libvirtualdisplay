@@ -4,8 +4,9 @@
 
 namespace virtual_display::driver {
   // Obtained from the OS request context, never decoded from an IOCTL or pipe
-  // payload. process_start distinguishes PID reuse. Native import must retain
-  // the opened process handle used to check these values through duplication.
+  // payload. The Windows driver supplies a constant process_start: authorization is
+  // the device interface ACL plus the display's 32-byte owner capability, and the
+  // PID only keeps two live consumers of one lease apart.
   struct FrameRequestPeer {
     std::uint64_t process_id {};
     std::uint64_t process_start {};
@@ -16,9 +17,9 @@ namespace virtual_display::driver {
   class FrameResourceImporter {
   public:
     virtual ~FrameResourceImporter() = default;
-    // Must duplicate from this exact authenticated process, validate all six
+    // Must take ownership of the six handles the request names, validate all six
     // objects and their device/geometry/header, and return only owned resources.
-    // Partial failure destroys local duplicates; source handles stay caller-owned.
+    // Failure closes them.
     virtual std::shared_ptr<FrameRingResources> import(
       const FrameRequestPeer &peer, const FrameRingRegisterRequest &request) = 0;
   };
@@ -27,6 +28,9 @@ namespace virtual_display::driver {
   struct FrameWireResult {
     FrameWireStatus status {FrameWireStatus::InvalidInput};
     FrameRingReply reply {};
+    // The request repeats the one already recorded for this display, so it carries
+    // no new handles: its values name objects owned (or already closed) by the first.
+    bool replay {};
   };
 
   // Control-plane implementation, serialized with DisplayStore and FrameRingLifetime.

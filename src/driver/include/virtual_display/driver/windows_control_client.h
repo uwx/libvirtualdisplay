@@ -58,6 +58,9 @@ namespace virtual_display::driver {
 
   std::vector<WindowsControlDeviceInfo> enumerate_control_devices(std::uint32_t *native_error = nullptr);
   WindowsControlOpenResult open_first_control_device();
+  // Opens the display device Windows created for one remote session. The device appears
+  // some time after the session does, so ERROR_FILE_NOT_FOUND is a reason to retry.
+  WindowsControlOpenResult open_remote_session_device(std::uint32_t session_id);
 }  // namespace virtual_display::driver
 
 #endif

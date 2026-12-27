@@ -18,6 +18,7 @@ PnpLockdown=1
 
 [Standard.NTamd64]
 %DeviceName%=Device_Install, Root\SunshineVirtualDisplay
+%RemoteDeviceName%=Remote_Install, @VDD_REMOTE_HARDWARE_ID@
 
 [SourceDisksNames]
 1=%DiskName%,,,""
@@ -64,6 +65,37 @@ UmdfService=SunshineVirtualDisplayDriver,SunshineVirtualDisplayDriver_Install
 UmdfServiceOrder=SunshineVirtualDisplayDriver
 UmdfKernelModeClientPolicy=AllowKernelModeClients
 
+; Device created by the Windows remote desktop stack, one per remote session. Each gets its
+; own host process, so it carries no DeviceGroupId.
+[Remote_Install.NT]
+CopyFiles=UMDriverCopy
+
+[Remote_Install.NT.hw]
+AddReg=Remote_Install_Hw_AddReg
+
+[Remote_Install_Hw_AddReg]
+HKR,,"UpperFilters",0x00010000,"IndirectKmd"
+HKR,,Security,,"@VDD_REMOTE_SECURITY_DESCRIPTOR@"
+HKR,,"ConfigVersion",0x00010001,1
+
+[Remote_Install.NT.Interfaces]
+AddInterface=@VDD_REMOTE_INTERFACE_GUID@,,RemoteInterface
+
+[RemoteInterface]
+AddReg=RemoteInterface_AddReg
+
+[RemoteInterface_AddReg]
+HKR,,Security,,"@VDD_REMOTE_SECURITY_DESCRIPTOR@"
+
+[Remote_Install.NT.Services]
+AddService=WUDFRd,0x000001fa,WUDFRD_ServiceInstall
+
+[Remote_Install.NT.Wdf]
+UmdfService=SunshineVirtualDisplayDriver,SunshineVirtualDisplayDriver_Install
+UmdfServiceOrder=SunshineVirtualDisplayDriver
+UmdfKernelModeClientPolicy=AllowKernelModeClients
+UmdfHostProcessSharing=ProcessSharingDisabled
+
 [SunshineVirtualDisplayDriver_Install]
 UmdfLibraryVersion=2.25.0
 ServiceBinary=%12%\UMDF\SunshineVirtualDisplayDriver.dll
@@ -75,5 +107,6 @@ SunshineVirtualDisplayDriver.dll
 [Strings]
 ManufacturerName="Sunshine"
 DeviceName="Sunshine Virtual Display Driver"
+RemoteDeviceName="Sunshine Remote Session Display"
 DiskName="Sunshine Virtual Display Driver Installation Disk"
 WudfRdDisplayName="Windows Driver Foundation - User-mode Driver Framework Reflector"

@@ -34,11 +34,11 @@ namespace virtual_display::driver {
       // delayed request from the previous process could replace its successor.
       if (old->second.peer != peer) return {FrameWireStatus::Unauthorized, {}};
       if (r.client_cookie <= old->second.request.client_cookie) {
-        if (r.client_cookie == old->second.request.client_cookie && old->second.reply.ring_generation &&
-            same_frame_ring_request(old->second.request, r)) {
-          return {FrameWireStatus::Success, old->second.reply};
+        const bool replay = same_frame_ring_request(old->second.request, r);
+        if (replay && old->second.reply.ring_generation) {
+          return {FrameWireStatus::Success, old->second.reply, true};
         }
-        return {FrameWireStatus::StaleGeneration, {}};
+        return {FrameWireStatus::StaleGeneration, {}, replay};
       }
     }
     // Reserve the bounded high-water entry before importing/registering. Failed

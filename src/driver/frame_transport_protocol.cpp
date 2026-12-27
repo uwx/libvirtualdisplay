@@ -15,6 +15,7 @@ namespace virtual_display::driver {
            target.width >= kMinWidth && target.width <= kMaxWidth &&
            target.height >= kMinHeight && target.height <= kMaxHeight &&
            (target.adapter_luid.low_part != 0 || target.adapter_luid.high_part != 0) &&
+           target.driver_process_id != 0 && target.reserved == 0 &&
            ((target.format == 87 && target.color_space == 0) || (target.format == 10 && target.color_space == 1));
   }
 

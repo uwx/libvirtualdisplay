@@ -1,0 +1,4 @@
+LIBRARY VibepolloRdsProvider
+EXPORTS
+    DllGetClassObject PRIVATE
+    DllCanUnloadNow PRIVATE

@@ -25,6 +25,15 @@ namespace virtual_display::driver {
     {0x86, 0xef, 0xe4, 0xc6, 0x71, 0x93, 0x2d, 0x63}
   };
 
+  // Registered only by the per-session device Windows creates for a remote session.
+  // It never carries kDeviceInterfaceGuid, so console control clients cannot open it.
+  inline constexpr Guid kRemoteSessionInterfaceGuid {
+    0xb7f1c2de,
+    0x4a63,
+    0x4c0e,
+    {0x9d, 0x57, 0x2f, 0x6a, 0x81, 0xe0, 0xc3, 0x94}
+  };
+
   inline constexpr Guid kApiNamespaceGuid {
     0xa2864284,
     0x77fe,
@@ -33,7 +42,7 @@ namespace virtual_display::driver {
   };
 
   inline constexpr std::uint16_t kProtocolVersionMajor = 3;
-  inline constexpr std::uint16_t kProtocolVersionMinor = 8;
+  inline constexpr std::uint16_t kProtocolVersionMinor = 9;
   inline constexpr std::uint16_t kProtocolVersionPatch = 0;
   inline constexpr std::uint16_t kMinimumCompatibleProtocolVersionMinor = 6;
 

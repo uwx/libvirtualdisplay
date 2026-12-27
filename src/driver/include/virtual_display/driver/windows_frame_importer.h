@@ -7,11 +7,18 @@
 #include <wrl/client.h>
 
 namespace virtual_display::driver {
-  // Native request adapter must supply WdfRequestGetRequestorProcessId(request),
-  // not the device opener PID or a broker/client-supplied payload PID. The
-  // capture helper pins that process instance and verifies creation time again
-  // on import. Broker forwarding is deliberately unsupported for handle IOCTLs.
-  std::optional<FrameRequestPeer> capture_frame_request_peer(std::uint32_t requestor_pid);
+  // The six driver-local handles one register request transferred. Construct only from a
+  // request that passed valid_frame_ring_request(); whatever is not taken gets closed.
+  class TransferredFrameHandles {
+  public:
+    explicit TransferredFrameHandles(const FrameRingRegisterRequest &request);
+    ~TransferredFrameHandles();
+    TransferredFrameHandles(const TransferredFrameHandles &) = delete;
+    TransferredFrameHandles &operator=(const TransferredFrameHandles &) = delete;
+    std::array<HANDLE, 6> take() { return std::exchange(handles_, {}); }
+  private:
+    std::array<HANDLE, 6> handles_ {};
+  };
 
   class WindowsImportedFrameRing final: public FrameRingResources {
   public:
@@ -29,18 +36,18 @@ namespace virtual_display::driver {
   private:
     friend class WindowsFrameImporter;
     FrameRingRegisterRequest request_ {};
-    HANDLE source_process_ {};
     std::array<HANDLE, 6> handles_ {};
   };
 
   class WindowsFrameImporter final: public FrameResourceImporter {
   public:
     WindowsFrameImporter() = default;
-    explicit WindowsFrameImporter(ID3D11Device1 *device);
+    WindowsFrameImporter(ID3D11Device1 *device, TransferredFrameHandles *handles);
     std::shared_ptr<FrameRingResources> import(const FrameRequestPeer &peer,
                                              const FrameRingRegisterRequest &request) override;
   private:
     Microsoft::WRL::ComPtr<ID3D11Device1> device_;
+    TransferredFrameHandles *handles_ {};
   };
 }
 #endif

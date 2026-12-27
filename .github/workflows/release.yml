@@ -166,6 +166,8 @@ jobs:
           cmake -S . -B build-driver -G Ninja
           -DBUILD_TESTS=OFF
           -DBUILD_SUNSHINE_VIRTUAL_DISPLAY_DRIVER=ON
+          -DLIBVIRTUALDISPLAY_ENABLE_FRAME_TRANSPORT=ON
+          -DBUILD_VIBEPOLLO_RDS_PROVIDER=ON
           -DBUILD_VIRTUALDISPLAY_TOOLS=ON
           -DBUILD_VIRTUALDISPLAY_PROBE=ON
           '-DLIBVIRTUALDISPLAY_PACKAGE_VERSION=${{ steps.version.outputs.package_version }}'

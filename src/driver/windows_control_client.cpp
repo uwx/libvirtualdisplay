@@ -1,18 +1,22 @@
 #include "virtual_display/driver/windows_control_client.h"
 
+#include "virtual_display/driver/device_identity.h"
+#include "windows_control_io.h"
+
 #ifdef _WIN32
 
 #include <SetupAPI.h>
 
 #include <algorithm>
+#include <cstring>
 #include <limits>
+#include <memory>
 #include <utility>
 #include <vector>
 
 namespace virtual_display::driver {
   namespace {
     constexpr DWORD kControlIoTimeoutMs = 30'000;
-    constexpr DWORD kControlIoCancelWaitMs = 1'000;
 
     struct DevInfoSet {
       HDEVINFO value {INVALID_HANDLE_VALUE};
@@ -60,8 +64,8 @@ namespace virtual_display::driver {
       return nullptr;
     }
 
-    std::vector<std::wstring> enumerate_control_device_paths(std::uint32_t &native_error) {
-      const GUID interface_guid = to_windows_guid(kDeviceInterfaceGuid);
+    std::vector<std::wstring> enumerate_control_device_paths(const Guid &device_interface, std::uint32_t &native_error) {
+      const GUID interface_guid = to_windows_guid(device_interface);
       DevInfoSet device_info_set {
         SetupDiGetClassDevsW(
           &interface_guid,
@@ -150,6 +154,114 @@ namespace virtual_display::driver {
     }
   }
 
+  namespace detail {
+    struct PendingControlIo {
+      std::vector<std::byte> input;
+      std::vector<std::byte> output;
+      UniqueHandle event;
+      OVERLAPPED overlapped {};
+      DWORD returned {};
+
+      PendingControlIo(const void *source, const std::size_t input_size, const std::size_t output_size):
+          input(input_size), output(output_size), event(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {
+        overlapped.hEvent = event.value;
+        if (input_size) {
+          std::memcpy(input.data(), source, input_size);
+        }
+      }
+    };
+
+    DWORD WINAPI reap_control_io(void *context) {
+      std::unique_ptr<PendingControlIo> pending {static_cast<PendingControlIo *>(context)};
+      if (WaitForSingleObject(pending->event.value, INFINITE) != WAIT_OBJECT_0) {
+        // If completion cannot be observed, retaining the request is safer
+        // than freeing memory the kernel might still be using.
+        (void) pending.release();
+      }
+      return 0;
+    }
+
+    bool control_ioctl(
+      const HANDLE handle,
+      const std::uint32_t ioctl_code,
+      const void *input,
+      const std::size_t input_size,
+      void *output,
+      const std::size_t output_size,
+      std::size_t &bytes_returned,
+      std::uint32_t &native_error,
+      const DWORD timeout_ms,
+      decltype(&DeviceIoControl) issue
+    ) {
+    bytes_returned = 0;
+    native_error = 0;
+    if (handle == INVALID_HANDLE_VALUE || handle == nullptr ||
+        (input_size && !input) || (output_size && !output) ||
+        input_size > (std::numeric_limits<DWORD>::max)() ||
+        output_size > (std::numeric_limits<DWORD>::max)()) {
+      native_error = ERROR_INVALID_PARAMETER;
+      return false;
+    }
+
+    auto pending = std::make_unique<PendingControlIo>(input, input_size, output_size);
+    if (pending->event.value == invalid_event()) {
+      native_error = GetLastError();
+      return false;
+    }
+
+    const BOOL ok = issue(
+      handle,
+      static_cast<DWORD>(ioctl_code),
+      input_size ? pending->input.data() : nullptr,
+      static_cast<DWORD>(input_size),
+      output_size ? pending->output.data() : nullptr,
+      static_cast<DWORD>(output_size),
+      &pending->returned,
+      &pending->overlapped
+    );
+    if (!ok) {
+      const auto error = GetLastError();
+      if (error != ERROR_IO_PENDING) {
+        native_error = error;
+        return false;
+      }
+
+      const auto wait_result = WaitForSingleObject(pending->event.value, timeout_ms);
+      if (wait_result != WAIT_OBJECT_0) {
+        native_error = wait_result == WAIT_TIMEOUT ? ERROR_TIMEOUT : GetLastError();
+        (void) CancelIoEx(handle, &pending->overlapped);
+        // Cancellation is only a request. The kernel may still access OVERLAPPED
+        // and both buffers after this function returns. Retain them until the
+        // event signals even when cancellation is slow or loses a completion race.
+        auto *request = pending.release();
+        const auto reaper = CreateThread(nullptr, 0, reap_control_io, request, 0, nullptr);
+        if (reaper) {
+          CloseHandle(reaper);
+        } else {
+          // Resource exhaustion must not turn a timeout into a use-after-free.
+          (void) reap_control_io(request);
+        }
+        return false;
+      }
+    }
+
+    if (!GetOverlappedResult(handle, &pending->overlapped, &pending->returned, FALSE)) {
+      native_error = GetLastError();
+      return false;
+    }
+
+    if (pending->returned > output_size) {
+      native_error = ERROR_INVALID_DATA;
+      return false;
+    }
+    if (pending->returned) {
+      std::memcpy(output, pending->output.data(), pending->returned);
+    }
+    bytes_returned = pending->returned;
+    return true;
+    }
+  }  // namespace detail
+
   bool WindowsControlTransport::ioctl(
     const std::uint32_t ioctl_code,
     const void *input,
@@ -159,69 +271,13 @@ namespace virtual_display::driver {
     std::size_t &bytes_returned,
     std::uint32_t &native_error
   ) {
-    bytes_returned = 0;
-    native_error = 0;
-    if (!valid() ||
-        input_size > (std::numeric_limits<DWORD>::max)() ||
-        output_size > (std::numeric_limits<DWORD>::max)()) {
-      native_error = ERROR_INVALID_PARAMETER;
-      return false;
-    }
-
-    UniqueHandle event {
-      CreateEventW(nullptr, TRUE, FALSE, nullptr)
-    };
-    if (event.value == invalid_event()) {
-      native_error = GetLastError();
-      return false;
-    }
-
-    OVERLAPPED overlapped {};
-    overlapped.hEvent = event.value;
-    DWORD returned = 0;
-    const BOOL ok = DeviceIoControl(
-      handle_,
-      static_cast<DWORD>(ioctl_code),
-      const_cast<void *>(input),
-      static_cast<DWORD>(input_size),
-      output,
-      static_cast<DWORD>(output_size),
-      &returned,
-      &overlapped
-    );
-    if (!ok) {
-      const auto error = GetLastError();
-      if (error != ERROR_IO_PENDING) {
-        native_error = error;
-        return false;
-      }
-
-      const auto wait_result = WaitForSingleObject(event.value, kControlIoTimeoutMs);
-      if (wait_result == WAIT_TIMEOUT) {
-        native_error = ERROR_TIMEOUT;
-        CancelIoEx(handle_, &overlapped);
-        (void) WaitForSingleObject(event.value, kControlIoCancelWaitMs);
-        return false;
-      }
-      if (wait_result != WAIT_OBJECT_0) {
-        native_error = GetLastError();
-        CancelIoEx(handle_, &overlapped);
-        return false;
-      }
-    }
-
-    if (!GetOverlappedResult(handle_, &overlapped, &returned, FALSE)) {
-      native_error = GetLastError();
-      return false;
-    }
-
-    bytes_returned = returned;
-    return true;
+    return detail::control_ioctl(handle_, ioctl_code, input, input_size, output, output_size,
+                                 bytes_returned, native_error, kControlIoTimeoutMs);
   }
 
   std::vector<WindowsControlDeviceInfo> enumerate_control_devices(std::uint32_t *native_error) {
     std::uint32_t enumerate_error = ERROR_SUCCESS;
-    auto paths = enumerate_control_device_paths(enumerate_error);
+    auto paths = enumerate_control_device_paths(kDeviceInterfaceGuid, enumerate_error);
     if (native_error) {
       *native_error = enumerate_error;
     }
@@ -253,39 +309,57 @@ namespace virtual_display::driver {
     return devices;
   }
 
-  WindowsControlOpenResult open_first_control_device() {
-    std::uint32_t last_error = ERROR_SUCCESS;
-    const auto paths = enumerate_control_device_paths(last_error);
+  namespace {
+    template<class Accept>
+    WindowsControlOpenResult open_control_device(const Guid &device_interface, Accept &&accept) {
+      std::uint32_t last_error = ERROR_SUCCESS;
+      const auto paths = enumerate_control_device_paths(device_interface, last_error);
 
-    for (const auto &path : paths) {
-      UniqueHandle handle {
-        CreateFileW(
-          path.c_str(),
-          GENERIC_READ | GENERIC_WRITE,
-          FILE_SHARE_READ | FILE_SHARE_WRITE,
-          nullptr,
-          OPEN_EXISTING,
-          FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
-          nullptr
-        )
-      };
-      if (handle.value != INVALID_HANDLE_VALUE) {
-        auto transport = std::make_unique<WindowsControlTransport>(handle.release());
-        return {
-          ControlStatus::Success,
-          std::move(transport),
-          0,
-          path
+      for (const auto &path : paths) {
+        if (!accept(path)) {
+          continue;
+        }
+        UniqueHandle handle {
+          CreateFileW(
+            path.c_str(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
+            nullptr
+          )
         };
+        if (handle.value != INVALID_HANDLE_VALUE) {
+          auto transport = std::make_unique<WindowsControlTransport>(handle.release());
+          return {
+            ControlStatus::Success,
+            std::move(transport),
+            0,
+            path
+          };
+        }
+
+        last_error = GetLastError();
       }
 
-      last_error = GetLastError();
+      if (last_error == ERROR_SUCCESS || last_error == ERROR_NO_MORE_ITEMS) {
+        last_error = ERROR_FILE_NOT_FOUND;
+      }
+      return {ControlStatus::TransportFailed, {}, last_error, {}};
     }
+  }  // namespace
 
-    if (last_error == ERROR_SUCCESS || last_error == ERROR_NO_MORE_ITEMS) {
-      last_error = ERROR_FILE_NOT_FOUND;
-    }
-    return {ControlStatus::TransportFailed, {}, last_error, {}};
+  WindowsControlOpenResult open_first_control_device() {
+    return open_control_device(kDeviceInterfaceGuid, [](const std::wstring &) {
+      return true;
+    });
+  }
+
+  WindowsControlOpenResult open_remote_session_device(const std::uint32_t session_id) {
+    return open_control_device(kRemoteSessionInterfaceGuid, [session_id](const std::wstring &path) {
+      return remote_session_id_from_device_path(path) == session_id;
+    });
   }
 }  // namespace virtual_display::driver
 

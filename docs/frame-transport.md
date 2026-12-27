@@ -1,15 +1,20 @@
-# Experimental frame transport
+# Frame transport
 
-This is the opt-in source path for Nonary/Vibepollo#626. It implements the
+This is the source path for Nonary/Vibepollo#626. It implements the
 owner-authenticated ring, WDF request identity adapter, IddCx producer, and
-matching host capture integration. Both host and native driver build options
-default off. No signed driver, install, or release is part of this source change.
+matching host capture integration. Windows builds of the driver and host include
+it; capturing a console display through it stays an explicit host setting.
+
+Remote-session displays (`SunshineRemoteDisplay`, one device per Windows session)
+can only be captured this way, because no desktop API reaches another session.
+Their swap-chain worker also keeps a copy of the last desktop image and hands it
+to a newly registered ring, since a logon screen may present once and stay still.
 
 Protocol 3.8 adds `QueryFrameTransportCapabilities` (read access, no input, a
 40-byte `FrameTransportCapabilities` reply) and an owner-authenticated target
 query. The schema version is independent of the display-control minor version.
-The dispatcher reports zero capabilities in the default build and reports the
-four-slot keyed-mutex ring only when the explicit producer option is enabled.
+The dispatcher reports zero capabilities without the producer option and reports the
+four-slot keyed-mutex ring only when the producer option is enabled.
 The host still requires a live target query and successful ring registration
 before selecting frame push. The client treats compatible 3.6/3.7 drivers as
 having zero capabilities without issuing the new IOCTL. Old control requests
@@ -17,12 +22,12 @@ and protocol minimum 3.6 are unchanged.
 
 `FrameRingLifetime` and `FrameRingServer` implement registration and lifetime.
 The WDF path obtains the requestor PID from the actual request, binds the live
-owner lease/display generation, duplicates only the requestor's handles, and
-rejects broker-forwarded handle payloads. The IddCx worker validates its
+owner lease/display generation, and takes over six handles the host has already
+duplicated into the driver process named by the target reply. The IddCx worker validates its
 assigned adapter and active surface mode, copies into a bounded four-texture
 ring without waiting on busy slots, publishes keyed-mutex-protected metadata,
 and retires resources with the display lifetime. The host adapter consumes a
-private D3D11 copy and is compiled only by its matching default-off option.
+private D3D11 copy.
 
 ## Ownership and retirement implemented here
 
@@ -30,9 +35,10 @@ private D3D11 copy and is compiled only by its matching default-off option.
   Lease ID, display ID, owner capability and the driver's display generation
   must all match. Enumeration, permanent displays, plain unowned creation,
   expired leases and pending departure grant no pixel access.
-- Registration retains a validated resource bundle only on success. Failed
-  authorization or import leaves caller ownership unchanged. Imported native
-  resources belong to that bundle, never to a raw numeric-handle field here.
+- Registration retains a validated resource bundle only on success. The driver
+  owns the six handles as soon as a well-formed request arrives and closes them
+  on every failure, including failed authorization. An identical replay of a
+  request already seen transfers nothing and closes nothing.
 - Each replacement receives a driver-assigned nonzero ring generation. Scoped
   clear, device-loss completion and display departure cannot retire a newer
   ring/display generation. Reset retires registrations without reusing tokens
@@ -55,18 +61,15 @@ private D3D11 copy and is compiled only by its matching default-off option.
 
 ## Native constraints and remaining qualification
 
-1. Preserve the control interface ACL (SYSTEM and the broker service). The SYSTEM
-   host already opens the driver directly; broker-mediated requests remain
-   unsupported and need a separate authenticated handle-transfer design. The
-   handle source process comes from the WDF request context, not a PID claimed
-   in the request. Direct requestor identity, process-exit and cancellation
-   behavior still require Windows qualification.
-2. Duplicate only validated texture/section/event handles into driver ownership;
-   never adopt or close an arbitrary number in WUDFHost's handle table. Keep
-   requestor process identity alive through duplication. Define exactly which
-   side cleans up each duplicate on validation failure, partial import,
-   cancellation, successful registration and IOCTL completion loss. Unnamed
-   handles avoid globally named objects and cross-session namespace collisions.
+1. Preserve the control interface ACL (SYSTEM and the broker service). Together
+   with the 32-byte owner capability it is the whole authorization for a ring:
+   only a caller able to open the device can name handles in WUDFHost's table.
+   Broker-mediated requests remain unsupported.
+2. The host duplicates handles into the driver, not the reverse: WUDFHost runs as
+   LOCAL SERVICE and may not open a SYSTEM process. A request the driver rejects
+   as malformed is never adopted, so the host must send only requests that pass
+   `valid_frame_ring_request()`. Unnamed handles avoid globally named objects and
+   cross-session namespace collisions.
 3. Import on the render adapter LUID of the assigned IddCx swap chain. Check
    each actual texture's dimensions, format, array/mip/sample layout, bind flags,
    shared-NT-handle and keyed-mutex support. Restrict v1 to four textures with
@@ -103,10 +106,8 @@ DXGI handle duplication, GPU synchronization or IddCx callbacks.
 
 The current host packages self-signed release v1.6.4 from revision
 `2a29ea71a52d15522c95b3de532b6612c54d75cc`, independently of the submodule's
-source revision. Neither build option enables frame push by default. A native
-Windows/WDK build, direct requestor identity/process access checks, four old/new
-host-driver combinations, handle-negative tests, and lifecycle stress must
-precede enabling or shipping it. Keep WGC/DDA available throughout.
+source revision. A driver speaking ring version 1 reports a target size the
+version 2 client rejects, so the host falls back to WGC/DDA for console displays.
 
 Validate frame correctness and acquire-to-receiver timing at 60/120/240 Hz on
 AMD/NVIDIA/Intel, SDR/HDR, and across pause, resume, mode/adapter changes and

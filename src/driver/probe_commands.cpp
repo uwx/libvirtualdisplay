@@ -73,6 +73,9 @@ namespace virtual_display::driver {
     if (command == "--associate-color-profile") {
       return plan(5, (std::numeric_limits<int>::max)());
     }
+    if (command == "--rds-smoke") {
+      return plan(5, 5);
+    }
     if (command == "--self-test-permanent" ||
         command == "--self-test-4k240") {
       return plan(2, 3);
@@ -118,7 +121,7 @@ namespace virtual_display::driver {
   }
 
   ProbeCommandExecutionStage probe_command_execution_stage(const std::string_view command) {
-    if (command == "--diagnose") {
+    if (command == "--diagnose" || command == "--rds-smoke") {
       return ProbeCommandExecutionStage::NoControlDevice;
     }
     if (command == "--apply-extended-topology" ||

@@ -1,7 +1,7 @@
 set(MODULE libvirtualdisplay_driver)
 set(MODULE_ALIAS libvirtualdisplay::driver)
 
-file(GLOB HEADER_LIST CONFIGURE_DEPENDS "include/virtual_display/driver/*.h")
+file(GLOB HEADER_LIST CONFIGURE_DEPENDS "include/virtual_display/driver/*.h" "include/virtual_display/rds/*.h")
 file(GLOB SOURCE_LIST CONFIGURE_DEPENDS "*.cpp")
 
 add_library(${MODULE} STATIC ${HEADER_LIST} ${SOURCE_LIST})
@@ -11,13 +11,13 @@ target_include_directories(${MODULE} PUBLIC include)
 target_compile_features(${MODULE} PUBLIC cxx_std_20)
 
 option(LIBVIRTUALDISPLAY_ENABLE_FRAME_TRANSPORT
-        "Enable the experimental IddCx frame-push producer and registration IOCTLs" OFF)
+        "Enable the IddCx frame-push producer and registration IOCTLs" ${WIN32})
 if(LIBVIRTUALDISPLAY_ENABLE_FRAME_TRANSPORT)
     target_compile_definitions(${MODULE} PUBLIC VDD_ENABLE_FRAME_TRANSPORT=1)
 endif()
 
 if(WIN32)
-    target_link_libraries(${MODULE} PRIVATE setupapi d3d11 dxgi)
+    target_link_libraries(${MODULE} PRIVATE advapi32 setupapi d3d11 dxgi)
     # Both the Windows SDK and MinGW provide the umbrella import library;
     # kernelbase.lib is absent on some MSVC/SDK installations.
     target_link_libraries(${MODULE} PRIVATE onecore)
@@ -177,10 +177,24 @@ if(BUILD_SUNSHINE_VIRTUAL_DISPLAY_DRIVER)
     add_subdirectory(windows_driver)
 endif()
 
+# COM server that TermService loads to turn a host connection into a Windows remote session.
+if(MSVC AND CMAKE_PROJECT_NAME STREQUAL PROJECT_NAME)
+    set(_vibepollo_rds_provider_default ON)
+else()
+    set(_vibepollo_rds_provider_default OFF)
+endif()
+option(BUILD_VIBEPOLLO_RDS_PROVIDER "Build the Remote Desktop Services protocol provider DLL" ${_vibepollo_rds_provider_default})
+unset(_vibepollo_rds_provider_default)
+if(BUILD_VIBEPOLLO_RDS_PROVIDER)
+    add_subdirectory("${PROJECT_SOURCE_DIR}/src/rds_provider" rds_provider)
+endif()
+
 set(_libvirtualdisplay_tool_targets)
 
 if(WIN32 AND BUILD_VIRTUALDISPLAY_PROBE)
-    add_executable(virtualdisplay_probe "${PROJECT_SOURCE_DIR}/tools/virtualdisplay_probe.cpp")
+    add_executable(virtualdisplay_probe
+            "${PROJECT_SOURCE_DIR}/tools/virtualdisplay_probe.cpp"
+            "${PROJECT_SOURCE_DIR}/tools/rds_smoke.cpp")
     target_link_libraries(virtualdisplay_probe PRIVATE libvirtualdisplay::driver advapi32 d3d11 dxgi mscms)
     target_compile_features(virtualdisplay_probe PRIVATE cxx_std_20)
     install(TARGETS virtualdisplay_probe RUNTIME DESTINATION tools)

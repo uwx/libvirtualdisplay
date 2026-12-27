@@ -2,6 +2,7 @@
 #  define NOMINMAX
 #endif
 
+#include "virtual_display/driver/device_identity.h"
 #include "virtual_display/driver/ioctl_dispatcher.h"
 #include "virtual_display/driver/hdr_capabilities.h"
 #include "virtual_display/driver/lease_store.h"
@@ -88,6 +89,9 @@ namespace {
     sizeof(std::uint32_t);
   constexpr wchar_t kTemporaryDisplayProfilesValue[] = L"TemporaryDisplayProfiles";
   const GUID kControlInterfaceGuid = vdd::to_windows_guid(vdd::kDeviceInterfaceGuid);
+  const GUID kRemoteSessionInterfaceGuid = vdd::to_windows_guid(vdd::kRemoteSessionInterfaceGuid);
+  // Attempts beyond the first at activating a remote session's display path.
+  constexpr std::uint32_t kRemoteDisplayConfigRetries = 4;
 
   std::chrono::steady_clock::time_point lease_clock_now() noexcept {
     ULONGLONG unbiased_time_100ns {};
@@ -1409,6 +1413,20 @@ namespace {
     return STATUS_SUCCESS;
   }
 
+  // Remote sessions expose exactly the mode the host asked for.
+  template <typename Mode>
+  NTSTATUS write_single_mode(const UINT capacity, Mode *modes, UINT &count, const Mode &mode) {
+    count = 1;
+    if (capacity == 0) {
+      return STATUS_SUCCESS;
+    }
+    if (!modes) {
+      return STATUS_BUFFER_TOO_SMALL;
+    }
+    modes[0] = mode;
+    return STATUS_SUCCESS;
+  }
+
   HRESULT create_dxgi_device_for_luid(
     const LUID &adapter_luid,
     Microsoft::WRL::ComPtr<ID3D11Device> &device,
@@ -1984,12 +2002,14 @@ namespace {
   public:
     SwapChainProcessor(IDDCX_SWAPCHAIN swapchain, HANDLE next_surface_available,
                        const std::uint64_t display_id, const std::uint64_t display_generation,
-                       FrameRingSnapshotProvider frame_ring_snapshot_provider):
+                       FrameRingSnapshotProvider frame_ring_snapshot_provider,
+                       const bool republish_idle_frame):
         swapchain_ {swapchain},
         next_surface_available_ {next_surface_available},
         display_id_ {display_id},
         display_generation_ {display_generation},
         frame_ring_snapshot_provider_ {std::move(frame_ring_snapshot_provider)},
+        republish_idle_frame_ {republish_idle_frame},
         referenced_swapchain_ {reinterpret_cast<WDFOBJECT>(swapchain)} {
       if (referenced_swapchain_) {
         WdfObjectReference(referenced_swapchain_);
@@ -2318,6 +2338,8 @@ namespace {
         std::lock_guard lock {frame_mode_mutex_};
         frame_surface_mode_.reset();
       }
+      last_frame_.Reset();
+      last_frame_valid_ = false;
 #endif
       device_context_.Reset();
       dxgi_device_.Reset();
@@ -2342,11 +2364,19 @@ namespace {
       while (!stop_requested_.load(std::memory_order_acquire)) {
         HANDLE wait_handles[2] = {next_surface_available_, stop_event_};
         const DWORD handle_count = stop_event_ ? 2u : 1u;
-        const DWORD wait_result = WaitForMultipleObjects(handle_count, wait_handles, FALSE, 1000);
+        const DWORD wait_result = WaitForMultipleObjects(
+          handle_count, wait_handles, FALSE, republish_idle_frame_ ? 100 : 1000
+        );
         if (stop_requested_.load(std::memory_order_acquire)) {
           break;
         }
         if (wait_result == WAIT_TIMEOUT) {
+#if defined(VDD_ENABLE_FRAME_TRANSPORT)
+          if (!publish_idle_frame(render_adapter_luid)) {
+            delete_swapchain();
+            return;
+          }
+#endif
           continue;
         }
         if (handle_count == 2 && wait_result == WAIT_OBJECT_0 + 1) {
@@ -2424,45 +2454,12 @@ namespace {
           surface.Attach(surface_ptr);
 #if defined(VDD_ENABLE_FRAME_TRANSPORT)
           record_frame_transport_surface_mode(surface.Get(), render_adapter_luid);
-          if (frame_ring_snapshot_provider_ && display_generation_) {
-            auto snapshot = frame_ring_snapshot_provider_(display_id_, display_generation_);
-            if (snapshot.can_publish()) {
-              Microsoft::WRL::ComPtr<ID3D11Device1> producer_device;
-              if (FAILED(device_.As(&producer_device))) {
-                delete_swapchain();
-                return;
-              }
-              if (!frame_ring_producer_ || frame_ring_producer_->snapshot.ring_generation != snapshot.ring_generation ||
-                  frame_ring_producer_->snapshot.display_generation != snapshot.display_generation) {
-                frame_ring_producer_ = open_frame_ring_for_producer(
-                  snapshot, producer_device.Get(), render_adapter_luid, display_id_, display_generation_
-                );
-              } else {
-                frame_ring_producer_->snapshot = snapshot;
-                frame_ring_producer_->imported = std::dynamic_pointer_cast<vdd::WindowsImportedFrameRing>(snapshot.resources);
-              }
-              const auto publish_result = frame_ring_producer_ ? publish_frame_to_ring(
-                *frame_ring_producer_, surface.Get(), device_.Get(), device_context_.Get()
-              ) : FramePublishResult::PublishedOrDropped;
-              if (publish_result == FramePublishResult::ModeMismatch) {
-                // Keep servicing the IddCx swapchain, but retire this ring. The
-                // host's bounded first-frame/stall probe will reopen it against
-                // the newly reported mode (or fall back to WGC).
-                frame_ring_producer_->snapshot.retire_publication();
-                frame_ring_producer_.reset();
-                TraceLoggingWrite(g_trace_provider, "FrameRingProducerModeChanged", TraceLoggingUInt64(display_id_, "DisplayId"));
-              } else if (publish_result == FramePublishResult::Failed) {
-                TraceLoggingWrite(g_trace_provider, "FrameRingProducerFrameRejected", TraceLoggingUInt64(display_id_, "DisplayId"));
-                if (frame_ring_producer_) {
-                  frame_ring_producer_->snapshot.retire_publication();
-                  frame_ring_producer_.reset();
-                }
-                delete_swapchain();
-                return;
-              }
-            } else {
-              frame_ring_producer_.reset();
-            }
+          if (republish_idle_frame_) {
+            retain_last_frame(surface.Get());
+          }
+          if (!publish_to_ring(surface.Get(), render_adapter_luid, ring_snapshot())) {
+            delete_swapchain();
+            return;
           }
 #endif
           // Drop the acquired surface before reporting the frame complete so
@@ -2509,6 +2506,97 @@ namespace {
     }
 
 #if defined(VDD_ENABLE_FRAME_TRANSPORT)
+    vdd::FrameRingSnapshot ring_snapshot() const {
+      return frame_ring_snapshot_provider_ && display_generation_ ?
+        frame_ring_snapshot_provider_(display_id_, display_generation_) : vdd::FrameRingSnapshot {};
+    }
+
+    // Returns false only when this swapchain can no longer be serviced.
+    bool publish_to_ring(
+      IDXGIResource *surface,
+      const LUID &render_adapter_luid,
+      const vdd::FrameRingSnapshot &snapshot
+    ) {
+      if (!snapshot.can_publish()) {
+        frame_ring_producer_.reset();
+        return true;
+      }
+      Microsoft::WRL::ComPtr<ID3D11Device1> producer_device;
+      if (FAILED(device_.As(&producer_device))) {
+        return false;
+      }
+      if (!frame_ring_producer_ || frame_ring_producer_->snapshot.ring_generation != snapshot.ring_generation ||
+          frame_ring_producer_->snapshot.display_generation != snapshot.display_generation) {
+        frame_ring_producer_ = open_frame_ring_for_producer(
+          snapshot, producer_device.Get(), render_adapter_luid, display_id_, display_generation_
+        );
+      } else {
+        frame_ring_producer_->snapshot = snapshot;
+        frame_ring_producer_->imported = std::dynamic_pointer_cast<vdd::WindowsImportedFrameRing>(snapshot.resources);
+      }
+      if (!frame_ring_producer_) {
+        return true;
+      }
+      const auto publish_result = publish_frame_to_ring(
+        *frame_ring_producer_, surface, device_.Get(), device_context_.Get()
+      );
+      if (publish_result == FramePublishResult::PublishedOrDropped) {
+        published_ring_generation_ = snapshot.ring_generation;
+        return true;
+      }
+      frame_ring_producer_->snapshot.retire_publication();
+      frame_ring_producer_.reset();
+      if (publish_result == FramePublishResult::ModeMismatch) {
+        // Keep servicing the IddCx swapchain, but retire this ring. The
+        // host's bounded first-frame/stall probe will reopen it against
+        // the newly reported mode (or fall back to WGC).
+        TraceLoggingWrite(g_trace_provider, "FrameRingProducerModeChanged", TraceLoggingUInt64(display_id_, "DisplayId"));
+        return true;
+      }
+      TraceLoggingWrite(g_trace_provider, "FrameRingProducerFrameRejected", TraceLoggingUInt64(display_id_, "DisplayId"));
+      return false;
+    }
+
+    // A logon screen can present once and then stay still, so a ring registered later
+    // would never see a frame. Hand it the current desktop image once.
+    bool publish_idle_frame(const LUID &render_adapter_luid) {
+      if (!last_frame_valid_) {
+        return true;
+      }
+      const auto snapshot = ring_snapshot();
+      if (!snapshot.can_publish() || snapshot.ring_generation == published_ring_generation_) {
+        return true;
+      }
+      Microsoft::WRL::ComPtr<IDXGIResource> frame;
+      return SUCCEEDED(last_frame_.As(&frame)) && publish_to_ring(frame.Get(), render_adapter_luid, snapshot);
+    }
+
+    void retain_last_frame(IDXGIResource *surface) {
+      last_frame_valid_ = false;
+      Microsoft::WRL::ComPtr<ID3D11Texture2D> source;
+      if (!surface || FAILED(surface->QueryInterface(IID_PPV_ARGS(&source)))) {
+        return;
+      }
+      D3D11_TEXTURE2D_DESC desc {};
+      source->GetDesc(&desc);
+      D3D11_TEXTURE2D_DESC retained {};
+      if (last_frame_) {
+        last_frame_->GetDesc(&retained);
+      }
+      if (!last_frame_ || retained.Width != desc.Width || retained.Height != desc.Height || retained.Format != desc.Format) {
+        last_frame_.Reset();
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        desc.CPUAccessFlags = 0;
+        desc.MiscFlags = 0;
+        if (FAILED(device_->CreateTexture2D(&desc, nullptr, &last_frame_))) {
+          return;
+        }
+      }
+      device_context_->CopyResource(last_frame_.Get(), source.Get());
+      last_frame_valid_ = true;
+    }
+
     void record_frame_transport_surface_mode(IDXGIResource *surface, const LUID &render_adapter_luid) {
       // Clear the last known mode before inspecting this acquired surface.
       // A transient unsupported descriptor must never leave an old target
@@ -2549,6 +2637,7 @@ namespace {
     std::uint64_t display_id_ {};
     std::uint64_t display_generation_ {};
     FrameRingSnapshotProvider frame_ring_snapshot_provider_ {};
+    bool republish_idle_frame_ {};
     HANDLE stop_event_ {};
     std::atomic<bool> stop_requested_ {false};
     std::thread worker_ {};
@@ -2565,6 +2654,9 @@ namespace {
     bool device_ready_ {};
     LUID render_adapter_luid_ {};
     std::shared_ptr<FrameRingProducerResources> frame_ring_producer_ {};
+    std::uint64_t published_ring_generation_ {};
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> last_frame_;
+    bool last_frame_valid_ {};
     std::mutex frame_mode_mutex_ {};
     std::optional<FrameTransportSurfaceMode> frame_surface_mode_ {};
 #endif
@@ -2807,9 +2899,14 @@ namespace {
 
   class IddCxBackend: public vdd::DisplayDriverBackend {
   public:
-    IddCxBackend(WDFDRIVER driver, WDFDEVICE device):
+    IddCxBackend(WDFDRIVER driver, WDFDEVICE device, const bool remote_session):
         driver_ {driver},
-        device_ {device} {
+        device_ {device},
+        remote_session_ {remote_session} {
+    }
+
+    [[nodiscard]] bool remote_session() const {
+      return remote_session_;
     }
 
     void set_frame_ring_snapshot_provider(FrameRingSnapshotProvider provider) {
@@ -2885,6 +2982,13 @@ namespace {
         IDDCX_ADAPTER_FLAGS_CAN_PROCESS_FP16 :
         IDDCX_ADAPTER_FLAGS_NONE;
       caps.MaxMonitorsSupported = kMaxPermanentDisplays + kMaxTemporaryDisplays;
+      if (remote_session_) {
+        caps.Flags = IDDCX_ADAPTER_FLAGS_REMOTE_SESSION_DRIVER | IDDCX_ADAPTER_FLAGS_USE_SMALLEST_MODE;
+        if (has_hdr_iddcx_ddi()) {
+          caps.Flags |= IDDCX_ADAPTER_FLAGS_REMOTE_ALL_TARGET_MODES_MONITOR_COMPATIBLE;
+        }
+        caps.MaxMonitorsSupported = 1;
+      }
       caps.EndPointDiagnostics.Size = sizeof(caps.EndPointDiagnostics);
       // The virtual sink does not render an endpoint image or apply the OS
       // 3x4 color-space/gamma transform to a downstream panel. Keep the
@@ -2893,7 +2997,10 @@ namespace {
       caps.EndPointDiagnostics.GammaSupport = hdr_capabilities.endpoint_gamma_transform ?
         IDDCX_FEATURE_IMPLEMENTATION_SOFTWARE :
         IDDCX_FEATURE_IMPLEMENTATION_NONE;
-      caps.EndPointDiagnostics.TransmissionType = IDDCX_TRANSMISSION_TYPE_WIRED_OTHER;
+      // NETWORK_OTHER is rejected by the IddCx shipped with Windows 11 24H2.
+      caps.EndPointDiagnostics.TransmissionType = remote_session_ ?
+        IDDCX_TRANSMISSION_TYPE_OTHER :
+        IDDCX_TRANSMISSION_TYPE_WIRED_OTHER;
       caps.EndPointDiagnostics.pEndPointFriendlyName = const_cast<PWSTR>(L"Sunshine Virtual Display Adapter");
       caps.EndPointDiagnostics.pEndPointManufacturerName = const_cast<PWSTR>(L"Sunshine");
       caps.EndPointDiagnostics.pEndPointModelName = const_cast<PWSTR>(L"SunshineVirtualDisplay");
@@ -2934,6 +3041,10 @@ namespace {
     }
 
     vdd::BackendError reserve_temporary_display_identity(const vdd::DisplayDescriptor &descriptor) override {
+      if (remote_session_) {
+        // The device dies with its session and the console user's settings are not ours.
+        return vdd::BackendError::None;
+      }
       const auto dpi_value = read_retained_temporary_dpi_value(descriptor);
       // A nullopt dpi_value is ambiguous: it can mean "the user is on
       // recommended scaling / has no retained value" or "the interactive
@@ -2958,6 +3069,9 @@ namespace {
     }
 
     vdd::BackendError unreserve_temporary_display_identity(const std::uint64_t display_id) override {
+      if (remote_session_) {
+        return vdd::BackendError::None;
+      }
       const auto result = remove_temporary_display_profile(driver_, device_, display_id);
       {
         std::lock_guard lock {mutex_};
@@ -3257,6 +3371,7 @@ namespace {
       {
         std::unique_lock lock {mutex_};
         shutting_down_ = true;
+        departure_cv_.notify_all();
         if (monitor_arrivals_in_flight_ > 0 ||
             monitor_departures_in_flight_ > 0 ||
             render_adapter_calls_in_flight_ > 0) {
@@ -3736,20 +3851,25 @@ namespace {
       // Use a digital sink type so Windows avoids WCG-only classification for
       // HDR, but avoid HDMI's legacy bandwidth ceiling that rejects 4K
       // high-refresh virtual modes.
-      monitor_info.MonitorType = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL;
+      monitor_info.MonitorType = remote_session_ ?
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED :
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL;
       monitor_info.ConnectorIndex = descriptor.connector_index;
       monitor_info.MonitorContainerId = vdd::to_windows_guid(descriptor.container_id);
       monitor_info.MonitorDescription.Size = sizeof(monitor_info.MonitorDescription);
       monitor_info.MonitorDescription.Type = IDDCX_MONITOR_DESCRIPTION_TYPE_EDID;
-      monitor_info.MonitorDescription.DataSize = static_cast<UINT>(record.descriptor.edid.size());
-      monitor_info.MonitorDescription.pData = record.descriptor.edid.data();
+      if (!remote_session_) {
+        // A remote monitor keeps the EDID type with no data, which means "no description".
+        monitor_info.MonitorDescription.DataSize = static_cast<UINT>(record.descriptor.edid.size());
+        monitor_info.MonitorDescription.pData = record.descriptor.edid.data();
+      }
 
       IDARG_IN_MONITORCREATE create_args {};
       create_args.ObjectAttributes = &monitor_attributes;
       create_args.pMonitorInfo = &monitor_info;
 
       try {
-        if (!register_monitor_description_mode(descriptor)) {
+        if (!remote_session_ && !register_monitor_description_mode(descriptor)) {
           // Never change the catalog of an already-registered live EDID.
           return {vdd::BackendError::Failed, {}, 0};
         }
@@ -3859,7 +3979,9 @@ namespace {
         TraceLoggingUInt32(arrival_out.OsTargetId, "OsTargetId")
       );
       TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "MonitorArrived");
-      if (!permanent) {
+      if (remote_session_) {
+        activate_remote_display_async(adapter, create_out.MonitorObject, descriptor);
+      } else if (!permanent) {
         std::optional<DWORD> retained_dpi_value;
         {
           std::lock_guard lock {mutex_};
@@ -3875,6 +3997,84 @@ namespace {
         vdd::from_windows_luid(arrival_out.OsAdapterLuid),
         arrival_out.OsTargetId
       };
+    }
+
+    // A remote session's desktop configuration starts empty, so an arrived monitor stays
+    // inactive until the driver asks for its path. Windows can refuse while the session is
+    // still being set up. Runs on its own worker because the retries outlast the bounded
+    // arrival; it is counted as an arrival so shutdown waits for it.
+    void activate_remote_display_async(
+      const IDDCX_ADAPTER adapter,
+      const IDDCX_MONITOR monitor,
+      const vdd::DisplayDescriptor &descriptor
+    ) {
+      {
+        std::lock_guard lock {mutex_};
+        ++monitor_arrivals_in_flight_;
+      }
+      WdfObjectReference(reinterpret_cast<WDFOBJECT>(adapter));
+      WdfObjectReference(reinterpret_cast<WDFOBJECT>(monitor));
+      try {
+        std::thread {[this, adapter, monitor, descriptor]() {
+          const auto adapter_reference = WdfObjectReferenceGuard::adopt(reinterpret_cast<WDFOBJECT>(adapter));
+          const auto monitor_reference = WdfObjectReferenceGuard::adopt(reinterpret_cast<WDFOBJECT>(monitor));
+          activate_remote_display(adapter, monitor, descriptor);
+          finish_monitor_arrival();
+        }}.detach();
+      } catch (...) {
+        WdfObjectDereference(reinterpret_cast<WDFOBJECT>(monitor));
+        WdfObjectDereference(reinterpret_cast<WDFOBJECT>(adapter));
+        finish_monitor_arrival();
+        TraceLoggingWrite(g_trace_provider, "RemoteDisplayActivationWorkerFailed");
+      }
+    }
+
+    void activate_remote_display(
+      const IDDCX_ADAPTER adapter,
+      const IDDCX_MONITOR monitor,
+      const vdd::DisplayDescriptor &descriptor
+    ) {
+      const auto refresh = vdd::windows_driver_signal_frequencies(mode_shape_from_descriptor(descriptor)).vertical;
+      IDDCX_DISPLAYCONFIGPATH path {};
+      path.Size = sizeof(path);
+      path.MonitorObject = monitor;
+      path.Resolution = {descriptor.width, descriptor.height};
+      path.Rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
+      path.RefreshRate = {refresh.numerator, refresh.denominator};
+      path.VSyncFreqDivider = 1;
+      path.MonitorScaleFactor = 100;
+      IDARG_IN_ADAPTERDISPLAYCONFIGUPDATE update {};
+      update.PathCount = 1;
+      update.pPaths = &path;
+
+      const auto retired = [&]() {
+        const auto record = find_current_monitor_locked(descriptor.display_id, monitor);
+        return shutting_down_ || record == monitors_.end() || record->second.departing;
+      };
+      for (std::uint32_t attempt = 0;; ++attempt) {
+        {
+          std::unique_lock lock {mutex_};
+          if (attempt == 0 ? retired() : departure_cv_.wait_for(lock, std::chrono::seconds(attempt), retired)) {
+            return;
+          }
+        }
+        const auto status = IddCxAdapterDisplayConfigUpdate(adapter, &update);
+        TraceLoggingWrite(
+          g_trace_provider,
+          "RemoteDisplayConfigUpdate",
+          TraceLoggingUInt64(descriptor.display_id, "DisplayId"),
+          TraceLoggingUInt32(attempt, "Attempt"),
+          TraceLoggingInt32(status, "Status")
+        );
+        if (NT_SUCCESS(status)) {
+          return;
+        }
+        if (attempt == kRemoteDisplayConfigRetries) {
+          break;
+        }
+      }
+      TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "RemoteDisplayActivationFailed");
+      (void) depart_display(descriptor.display_id, descriptor.generation);
     }
 
     void finish_monitor_departure(
@@ -3901,7 +4101,7 @@ namespace {
         clear_lifecycle_unhealthy_if_settled_locked();
       }
 
-      if (descriptor_to_unregister) {
+      if (descriptor_to_unregister && !remote_session_) {
         unregister_monitor_description_mode(*descriptor_to_unregister);
       }
 
@@ -4176,7 +4376,7 @@ namespace {
       try {
         processor = std::make_unique<SwapChainProcessor>(
           args->hSwapChain, args->hNextSurfaceAvailable, context->display_id,
-          context->display_generation, frame_ring_snapshot_provider_
+          context->display_generation, frame_ring_snapshot_provider_, remote_session_
         );
       } catch (...) {
         return STATUS_GRAPHICS_INDIRECT_DISPLAY_ABANDON_SWAPCHAIN;
@@ -4419,6 +4619,17 @@ namespace {
       IDARG_OUT_GETDEFAULTDESCRIPTIONMODES *output
     ) {
       const auto requested = requested_mode_shape(monitor);
+      if (remote_session_) {
+        if (!input || !output || !requested) {
+          return STATUS_INVALID_PARAMETER;
+        }
+        output->PreferredMonitorModeIdx = 0;
+        return write_single_mode(
+          input->DefaultMonitorModeBufferInputCount, input->pDefaultMonitorModes,
+          output->DefaultMonitorModeBufferOutputCount,
+          make_monitor_mode(requested->preferred, IDDCX_MONITOR_MODE_ORIGIN_DRIVER)
+        );
+      }
       return fill_default_monitor_modes(input, output, requested ? &*requested : nullptr);
     }
 
@@ -4428,6 +4639,15 @@ namespace {
       IDARG_OUT_QUERYTARGETMODES *output
     ) {
       const auto requested_shape = requested_mode_shape(monitor);
+      if (remote_session_) {
+        if (!input || !output || !requested_shape) {
+          return STATUS_INVALID_PARAMETER;
+        }
+        return write_single_mode(
+          input->TargetModeBufferInputCount, input->pTargetModes,
+          output->TargetModeBufferOutputCount, make_target_mode(requested_shape->preferred)
+        );
+      }
       if (requested_shape.has_value()) {
         return fill_target_modes(input, output, &*requested_shape);
       }
@@ -4441,11 +4661,33 @@ namespace {
       IDARG_OUT_QUERYTARGETMODES *output
     ) {
       const auto requested_shape = requested_mode_shape(monitor);
+      if (remote_session_) {
+        if (!input || !output || !requested_shape) {
+          return STATUS_INVALID_PARAMETER;
+        }
+        auto mode = make_target_mode2(requested_shape->preferred);
+        populate_rgb_wire_bits(mode.BitsPerComponent, IDDCX_BITS_PER_COMPONENT_8);
+        return write_single_mode(
+          input->TargetModeBufferInputCount, input->pTargetModes, output->TargetModeBufferOutputCount, mode
+        );
+      }
       if (requested_shape.has_value()) {
         return fill_target_modes2(input, output, &*requested_shape);
       }
 
       return fill_target_modes2(input, output);
+    }
+
+    NTSTATUS get_physical_size(IDDCX_MONITOR monitor, IDARG_OUT_MONITORGETPHYSICALSIZE *output) {
+      auto *context = GetMonitorContext(monitor);
+      std::lock_guard lock {mutex_};
+      const auto record = find_current_monitor_locked(context->display_id, monitor);
+      if (record == monitors_.end()) {
+        return STATUS_NO_DATA_DETECTED;
+      }
+      output->PhysicalWidth = record->second.descriptor.physical_width_mm;
+      output->PhysicalHeight = record->second.descriptor.physical_height_mm;
+      return STATUS_SUCCESS;
     }
 
     bool lifecycle_unhealthy() {
@@ -4480,6 +4722,7 @@ namespace {
     std::condition_variable departure_cv_ {};
     WDFDRIVER driver_ {};
     WDFDEVICE device_ {};
+    const bool remote_session_ {};
     IDDCX_ADAPTER adapter_ {};
     LUID preferred_render_adapter_luid_ {};
     FrameRingSnapshotProvider frame_ring_snapshot_provider_ {};
@@ -4496,14 +4739,17 @@ namespace {
 
   class DeviceState {
   public:
-    DeviceState(WDFDRIVER driver, WDFDEVICE device):
-        backend {driver, device},
+    DeviceState(WDFDRIVER driver, WDFDEVICE device, const bool remote_session):
+        backend {driver, device, remote_session},
         controller {
-          vdd::DisplayStore {
-            kMaxPermanentDisplays,
-            kMaxTemporaryDisplays,
-            load_temporary_connector_reservations(driver, device)
-          },
+          // A remote session has one monitor, so the store hands out connector 0 only.
+          remote_session ?
+            vdd::DisplayStore {0, 1} :
+            vdd::DisplayStore {
+              kMaxPermanentDisplays,
+              kMaxTemporaryDisplays,
+              load_temporary_connector_reservations(driver, device)
+            },
           backend
         },
         dispatcher {controller}
@@ -4558,6 +4804,24 @@ namespace {
       const std::uint32_t requestor_pid,
       const std::chrono::steady_clock::time_point now
     ) {
+#if defined(VDD_ENABLE_FRAME_TRANSPORT)
+      // A well-formed register request has already moved six handles into this process,
+      // so every exit below that does not hand them to a ring must close them.
+      std::unique_ptr<vdd::TransferredFrameHandles> transferred_handles;
+      if (io_control_code == vdd::kIoctlRegisterFrameRing && input &&
+          input_buffer_length == sizeof(vdd::FrameRingRegisterRequest)) {
+        vdd::FrameRingRegisterRequest request {};
+        std::memcpy(&request, input, sizeof(request));
+        if (vdd::valid_frame_ring_request(request)) {
+          transferred_handles = std::make_unique<vdd::TransferredFrameHandles>(request);
+        }
+      }
+#endif
+      if (backend.remote_session() &&
+          (io_control_code == vdd::kIoctlSetPermanentDisplayCount ||
+           io_control_code == vdd::kIoctlSetDisplayManifest)) {
+        return {vdd::IoctlStatus::InvalidRequest, 0, {}};
+      }
       if (backend.lifecycle_unhealthy() && !can_dispatch_while_backend_unhealthy(io_control_code)) {
         TraceLoggingWrite(
           g_trace_provider,
@@ -4589,10 +4853,10 @@ namespace {
       if (io_control_code == vdd::kIoctlQueryFrameTransportTarget ||
           io_control_code == vdd::kIoctlRegisterFrameRing ||
           io_control_code == vdd::kIoctlClearFrameRing) {
-        const auto peer = vdd::capture_frame_request_peer(requestor_pid);
-        if (!peer) return {vdd::IoctlStatus::InvalidRequest, 0, {}};
+        // Authorization is the device interface ACL plus the display's 32-byte owner
+        // capability. The PID only identifies which consumer registered a ring.
         return dispatch_frame_transport(io_control_code, input, input_buffer_length, output,
-                                        output_buffer_length, *peer, now);
+                                        output_buffer_length, {requestor_pid, 1}, now, transferred_handles.get());
       }
 #else
       (void) requestor_pid;
@@ -4634,7 +4898,7 @@ namespace {
     vdd::IoctlDispatchResult dispatch_frame_transport(
       const ULONG code, const void *input, const std::size_t input_size, void *output,
       const std::size_t output_size, const vdd::FrameRequestPeer &peer,
-      const std::chrono::steady_clock::time_point now
+      const std::chrono::steady_clock::time_point now, vdd::TransferredFrameHandles *transferred_handles
     ) {
       if (code == vdd::kIoctlQueryFrameTransportTarget) {
         if (!input || input_size != sizeof(vdd::FrameTransportTargetRequest)) {
@@ -4654,6 +4918,7 @@ namespace {
         target->adapter_luid = active_mode->adapter_luid;
         target->format = active_mode->format;
         target->color_space = active_mode->color_space;
+        target->driver_process_id = GetCurrentProcessId();
         if (!vdd::valid_frame_transport_target(*target, request)) {
           return {vdd::IoctlStatus::BackendFailed, 0, {}};
         }
@@ -4667,6 +4932,7 @@ namespace {
         if (!output || output_size < sizeof(vdd::FrameRingReply)) {
           return {vdd::IoctlStatus::InvalidOutputBuffer, 0, {}};
         }
+        if (!transferred_handles) return {vdd::IoctlStatus::InvalidRequest, 0, {}};
         vdd::FrameRingRegisterRequest request {};
         std::memcpy(&request, input, sizeof(request));
         vdd::FrameTransportTargetRequest target_request {};
@@ -4688,8 +4954,11 @@ namespace {
           request.display_id, request.display_generation, vdd::to_windows_luid(request.adapter_luid)
         );
         if (!import_device) return {vdd::IoctlStatus::BackendFailed, 0, {}};
-        vdd::WindowsFrameImporter importer {import_device.Get()};
+        vdd::WindowsFrameImporter importer {import_device.Get(), transferred_handles};
         const auto result = frame_ring_server.register_ring(peer, request, now, importer);
+        if (result.replay) {
+          (void) transferred_handles->take();
+        }
         if (result.status != vdd::FrameWireStatus::Success) {
           return {result.status == vdd::FrameWireStatus::InvalidInput ? vdd::IoctlStatus::InvalidRequest :
                   result.status == vdd::FrameWireStatus::StaleGeneration ? vdd::IoctlStatus::NotFound :
@@ -4853,6 +5122,27 @@ namespace {
     context->state = nullptr;
   }
 
+  // The remote desktop stack creates its device with our plain hardware ID; the console
+  // device is root-enumerated under a different one.
+  bool is_remote_session_device(PWDFDEVICE_INIT device_init) {
+    std::array<wchar_t, 512> hardware_ids {};
+    ULONG length {};
+    const auto status = WdfFdoInitQueryProperty(
+      device_init, DevicePropertyHardwareID, static_cast<ULONG>(sizeof(hardware_ids) - 2 * sizeof(wchar_t)),
+      hardware_ids.data(), &length
+    );
+    if (!NT_SUCCESS(status)) {
+      TraceLoggingWrite(g_trace_provider, "HardwareIdQueryFailed", TraceLoggingInt32(status, "Status"));
+      return false;
+    }
+    for (const wchar_t *id = hardware_ids.data(); *id; id += std::wcslen(id) + 1) {
+      if (_wcsicmp(id, vdd::kRemoteSessionHardwareIdW.data()) == 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   NTSTATUS retrieve_request_buffer(
     WDFREQUEST request,
     const bool output,
@@ -4882,12 +5172,14 @@ EVT_IDD_CX_MONITOR_QUERY_TARGET_MODES SunshineEvtQueryTargetModes;
 EVT_IDD_CX_ADAPTER_COMMIT_MODES SunshineEvtCommitModes;
 EVT_IDD_CX_PARSE_MONITOR_DESCRIPTION2 SunshineEvtParseMonitorDescription2;
 EVT_IDD_CX_ADAPTER_QUERY_TARGET_INFO SunshineEvtAdapterQueryTargetInfo;
+EVT_IDD_CX_ADAPTER_QUERY_TARGET_INFO SunshineEvtRemoteAdapterQueryTargetInfo;
 EVT_IDD_CX_ADAPTER_COMMIT_MODES2 SunshineEvtCommitModes2;
 EVT_IDD_CX_MONITOR_SET_DEFAULT_HDR_METADATA SunshineEvtSetDefaultHdrMetadata;
 EVT_IDD_CX_MONITOR_QUERY_TARGET_MODES2 SunshineEvtQueryTargetModes2;
 EVT_IDD_CX_MONITOR_SET_GAMMA_RAMP SunshineEvtSetGammaRamp;
 EVT_IDD_CX_MONITOR_ASSIGN_SWAPCHAIN SunshineEvtAssignSwapChain;
 EVT_IDD_CX_MONITOR_UNASSIGN_SWAPCHAIN SunshineEvtUnassignSwapChain;
+EVT_IDD_CX_MONITOR_GET_PHYSICAL_SIZE SunshineEvtMonitorGetPhysicalSize;
 
 extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT driver_object, PUNICODE_STRING registry_path) {
   WPP_INIT_TRACING(driver_object, registry_path);
@@ -4935,6 +5227,8 @@ NTSTATUS SunshineEvtDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT device_init) {
   pnp_callbacks.EvtDeviceD0Entry = SunshineEvtDeviceD0Entry;
   WdfDeviceInitSetPnpPowerEventCallbacks(device_init, &pnp_callbacks);
 
+  const bool remote_session = is_remote_session_device(device_init);
+
   IDD_CX_CLIENT_CONFIG idd_config;
   IDD_CX_CLIENT_CONFIG_INIT(&idd_config);
   idd_config.EvtIddCxDeviceIoControl = SunshineEvtIddCxDeviceIoControl;
@@ -4942,12 +5236,17 @@ NTSTATUS SunshineEvtDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT device_init) {
   idd_config.EvtIddCxMonitorGetDefaultDescriptionModes = SunshineEvtGetDefaultDescriptionModes;
   idd_config.EvtIddCxMonitorAssignSwapChain = SunshineEvtAssignSwapChain;
   idd_config.EvtIddCxMonitorUnassignSwapChain = SunshineEvtUnassignSwapChain;
+  // Windows calls this only for remote-session monitors, which carry no EDID.
+  idd_config.EvtIddCxMonitorGetPhysicalSize = SunshineEvtMonitorGetPhysicalSize;
   if (IDD_IS_FIELD_AVAILABLE(IDD_CX_CLIENT_CONFIG, EvtIddCxMonitorSetGammaRamp)) {
     idd_config.EvtIddCxMonitorSetGammaRamp = SunshineEvtSetGammaRamp;
   }
   if (has_hdr_iddcx_ddi()) {
     idd_config.EvtIddCxParseMonitorDescription2 = SunshineEvtParseMonitorDescription2;
-    idd_config.EvtIddCxAdapterQueryTargetInfo = SunshineEvtAdapterQueryTargetInfo;
+    // Windows can ask before IddCxAdapterInitAsync returns, when the adapter object has
+    // no context yet, so the device kind is chosen here.
+    idd_config.EvtIddCxAdapterQueryTargetInfo =
+      remote_session ? SunshineEvtRemoteAdapterQueryTargetInfo : SunshineEvtAdapterQueryTargetInfo;
     idd_config.EvtIddCxAdapterCommitModes2 = SunshineEvtCommitModes2;
     idd_config.EvtIddCxMonitorSetDefaultHdrMetaData = SunshineEvtSetDefaultHdrMetadata;
     idd_config.EvtIddCxMonitorQueryTargetModes2 = SunshineEvtQueryTargetModes2;
@@ -4976,7 +5275,7 @@ NTSTATUS SunshineEvtDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT device_init) {
 
   auto *context = GetDeviceContext(device);
   try {
-    context->state = new DeviceState(driver, device);
+    context->state = new DeviceState(driver, device, remote_session);
   } catch (...) {
     context->state = nullptr;
     TraceLoggingWrite(
@@ -4987,7 +5286,9 @@ NTSTATUS SunshineEvtDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT device_init) {
     return STATUS_INSUFFICIENT_RESOURCES;
   }
 
-  status = WdfDeviceCreateDeviceInterface(device, &kControlInterfaceGuid, nullptr);
+  status = WdfDeviceCreateDeviceInterface(
+    device, remote_session ? &kRemoteSessionInterfaceGuid : &kControlInterfaceGuid, nullptr
+  );
   if (!NT_SUCCESS(status)) {
     TraceLoggingWrite(g_trace_provider, "DeviceAddFailed", TraceLoggingInt32(status, "Status"));
     return status;
@@ -5079,6 +5380,32 @@ NTSTATUS SunshineEvtParseMonitorDescription2(
   IDARG_OUT_PARSEMONITORDESCRIPTION *output
 ) {
   return fill_monitor_modes2(input, output);
+}
+
+NTSTATUS SunshineEvtMonitorGetPhysicalSize(IDDCX_MONITOR monitor, IDARG_OUT_MONITORGETPHYSICALSIZE *output) {
+  if (!monitor || !output) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  auto *context = GetMonitorContext(monitor);
+  if (!context || !context->backend) {
+    return STATUS_NO_DATA_DETECTED;
+  }
+  return context->backend.load()->get_physical_size(monitor, output);
+}
+
+NTSTATUS SunshineEvtRemoteAdapterQueryTargetInfo(
+  IDDCX_ADAPTER,
+  IDARG_IN_QUERYTARGET_INFO *,
+  IDARG_OUT_QUERYTARGET_INFO *output
+) {
+  if (!output) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  output->TargetCaps = IDDCX_TARGET_CAPS_NONE;
+  populate_rgb_wire_bits(output->DitheringSupport, IDDCX_BITS_PER_COMPONENT_NONE);
+  return STATUS_SUCCESS;
 }
 
 NTSTATUS SunshineEvtAdapterQueryTargetInfo(

@@ -73,6 +73,9 @@ TEST_F(FrameRingServerTest, OwnerQueryReturnsTheCurrentLifetimeTokenAndModeBound
   qualified_target.adapter_luid = {1, 2};
   qualified_target.format = 87;
   qualified_target.color_space = 0;
+  // Without the producer's process the consumer has nowhere to put its handles.
+  EXPECT_FALSE(vdd::valid_frame_transport_target(qualified_target, request));
+  qualified_target.driver_process_id = 4321;
   EXPECT_TRUE(vdd::valid_frame_transport_target(qualified_target, request));
   qualified_target.format = 10;
   qualified_target.color_space = 1;
@@ -113,6 +116,58 @@ TEST_F(FrameRingServerTest, QueryStopsAfterExpiryOrPendingDeparture) {
   display.display_id = request.display_id;
   ASSERT_EQ(store.mark_temporary_display_pending_departure(display).error, vdd::StoreError::None);
   EXPECT_FALSE(server.query_target(peer, request, now));
+}
+
+namespace {
+  class AcceptingImporter final: public vdd::FrameResourceImporter {
+  public:
+    std::shared_ptr<vdd::FrameRingResources> import(
+      const vdd::FrameRequestPeer &, const vdd::FrameRingRegisterRequest &
+    ) override {
+      ++imports;
+      return std::make_shared<vdd::FrameRingResources>();
+    }
+
+    int imports {};
+  };
+}
+
+TEST_F(FrameRingServerTest, OnlyAnIdenticalRepeatOfTheRecordedRequestIsAReplay) {
+  const auto created = create_request();
+  ASSERT_EQ(store.create_temporary_display_owned(created, now).status.error, vdd::StoreError::None);
+  const auto target = server.query_target(peer, target_request(created), now);
+  ASSERT_TRUE(target);
+
+  vdd::FrameRingRegisterRequest request {};
+  request.lease_id = target->lease_id;
+  request.display_id = target->display_id;
+  request.display_generation = target->display_generation;
+  request.client_cookie = 5;
+  request.owner_capability = created.owner_capability;
+  request.adapter_luid = {1, 2};
+  request.width = target->width;
+  request.height = target->height;
+  request.format = 87;
+  request.texture_handles = {4, 8, 12, 16};
+  request.metadata_handle = 20;
+  request.event_handle = 24;
+
+  AcceptingImporter accepting;
+  const auto first = server.register_ring(peer, request, now, accepting);
+  EXPECT_EQ(first.status, vdd::FrameWireStatus::Success);
+  EXPECT_FALSE(first.replay);
+  const auto repeated = server.register_ring(peer, request, now, accepting);
+  EXPECT_EQ(repeated.status, vdd::FrameWireStatus::Success);
+  EXPECT_TRUE(repeated.replay);
+
+  // A stale cookie with its own handles still transferred them, so it is not a replay.
+  auto stale = request;
+  stale.client_cookie = 4;
+  stale.texture_handles = {40, 44, 48, 52};
+  const auto rejected = server.register_ring(peer, stale, now, accepting);
+  EXPECT_EQ(rejected.status, vdd::FrameWireStatus::StaleGeneration);
+  EXPECT_FALSE(rejected.replay);
+  EXPECT_EQ(accepting.imports, 1);
 }
 
 TEST(FrameTransportProtocol, RingRequestRejectsUnboundedTextureDimensions) {

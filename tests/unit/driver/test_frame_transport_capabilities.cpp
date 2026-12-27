@@ -149,6 +149,7 @@ TEST(FrameTransportTarget, ClientReturnsOnlyAnOwnerBoundLiveModeToken) {
   transport.target->adapter_luid = {1, 2};
   transport.target->format = 87;
   transport.target->color_space = 0;
+  transport.target->driver_process_id = 4321;
   vdd::FrameTransportTargetRequest request {};
   request.lease_id = 10;
   request.display_id = 20;
@@ -176,6 +177,7 @@ TEST(FrameTransportTarget, ClientRejectsInvalidRequestAndMismatchedModeReply) {
   transport.target->adapter_luid = {1, 2};
   transport.target->format = 10;
   transport.target->color_space = 0;
+  transport.target->driver_process_id = 4321;
   vdd::FrameTransportTargetRequest request {};
   request.lease_id = 10;
   request.display_id = 20;

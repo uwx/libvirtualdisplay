@@ -2,6 +2,7 @@
 #include "virtual_display/driver/probe_commands.h"
 #include "virtual_display/driver/device_identity.h"
 #include "virtual_display/driver/windows_control_client.h"
+#include "rds_smoke.h"
 
 #include <array>
 #include <algorithm>
@@ -90,6 +91,7 @@ namespace {
     std::cout
       << "virtualdisplay_probe commands:\n"
       << "  --diagnose\n"
+      << "  --rds-smoke <width> <height> <out.bmp>\n"
       << "  --apply-extended-topology\n"
       << "  --apply-manifest-topology\n"
       << "  --query-color-profiles\n"
@@ -1889,6 +1891,17 @@ int main(const int argc, char **argv) {
       return 2;
     }
     return diagnose_control_devices();
+  }
+
+  if (command == "--rds-smoke") {
+    std::uint32_t width {};
+    std::uint32_t height {};
+    if (!require_command_arg_count(command, argc) ||
+        !read_u32_arg(argc, argv, 2, 0, "width", width) ||
+        !read_u32_arg(argc, argv, 3, 0, "height", height)) {
+      return 2;
+    }
+    return run_rds_smoke(width, height, argv[4]);
   }
 
   if (command == "--apply-extended-topology") {
