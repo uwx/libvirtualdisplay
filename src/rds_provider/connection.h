@@ -20,6 +20,7 @@ namespace vibepollo::rds {
     // Calls for the pipe worker.
     void attach_callback(ComPtr<IWRdsProtocolConnectionCallback> callback);
     void inject(const wire::Message &message);
+    void open_device(std::uint32_t request);
     void send(wire::MessageType type, std::uint32_t value);
     void send_error(wire::ErrorStage stage, std::uint32_t code);
     // The host left. Tells TermService unless it closed the connection first.
@@ -68,6 +69,7 @@ namespace vibepollo::rds {
     ComPtr<IWRdsProtocolConnectionCallback> callback_;
     std::shared_ptr<SessionInput> input_;
     HANDLE driver_ {};
+    HANDLE offered_device_ {}; // pipe worker only, until the last reference goes
     ULONG session_id_ {0xFFFFFFFF};
     bool closed_ {};
   };

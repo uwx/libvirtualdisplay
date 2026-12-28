@@ -16,7 +16,7 @@
 // TermService loads. One pipe connection is one remote-session connection: closing it
 // disconnects the session.
 namespace virtual_display::rds {
-  inline constexpr std::uint32_t kProviderProtocolVersion = 1;
+  inline constexpr std::uint32_t kProviderProtocolVersion = 2;
   inline constexpr wchar_t kPipeName[] = LR"(\\.\pipe\Vibepollo.RdsProvider)";
   // LocalSystem and NT SERVICE\TermService. TermService needs access to its own pipe to
   // create further instances.
@@ -40,6 +40,7 @@ namespace virtual_display::rds {
     Key = 0x02,
     Mouse = 0x03,
     Bye = 0x04,
+    OpenDevice = 0x05, // u32 request number; answered by Device
     // provider -> host
     HelloAck = 0x81, // u32 protocol version
     Session = 0x82, // u32 session id; repeats when Windows moves the connection
@@ -48,6 +49,7 @@ namespace virtual_display::rds {
     Disconnect = 0x85, // u32 reason
     Closed = 0x86,
     Error = 0x87,
+    Device = 0x88,
   };
 
   enum class ErrorStage : std::uint32_t {
@@ -93,6 +95,19 @@ namespace virtual_display::rds {
     std::uint32_t code {};
   };
 
+  // The display device of the connection's session. Windows only lets processes of that session
+  // and of session 0 open it, and the host runs in the console's session, so TermService opens
+  // it. The handle is in TermService's table and stays valid until the host's next request or
+  // the end of the connection: duplicate it, never close it there.
+  struct DeviceMessage {
+    std::uint32_t request {};
+    std::uint32_t session_id {};
+    std::uint32_t error {}; // Win32; ERROR_FILE_NOT_FOUND while the device is still starting
+    std::uint32_t reserved {};
+    std::uint64_t handle {};
+  };
+
+  static_assert(sizeof(DeviceMessage) == 24);
   static_assert(sizeof(FrameHeader) == 8);
   static_assert(sizeof(HelloMessage) == 212);
   static_assert(sizeof(KeyMessage) == 4);
@@ -115,7 +130,10 @@ namespace virtual_display::rds {
       case MessageType::Input:
       case MessageType::Logon:
       case MessageType::Disconnect:
+      case MessageType::OpenDevice:
         return static_cast<std::uint32_t>(sizeof(std::uint32_t));
+      case MessageType::Device:
+        return static_cast<std::uint32_t>(sizeof(DeviceMessage));
       case MessageType::Error:
         return static_cast<std::uint32_t>(sizeof(ErrorMessage));
       case MessageType::Bye:

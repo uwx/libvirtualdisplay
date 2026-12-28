@@ -107,7 +107,11 @@ namespace vibepollo::rds {
 
       while (stream->read(message, INFINITE) == wire::PipeStream::ReadStatus::Message &&
              message.type != wire::MessageType::Bye) {
-        connection->inject(message);
+        if (message.type == wire::MessageType::OpenDevice) {
+          connection->open_device(message.as<std::uint32_t>());
+        } else {
+          connection->inject(message);
+        }
       }
       log(L"host left");
       connection->transport_closed();

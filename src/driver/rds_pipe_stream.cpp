@@ -46,6 +46,22 @@ namespace virtual_display::rds {
     }
   }
 
+  HANDLE PipeStream::duplicate_from_server(const std::uint64_t handle, DWORD &native_error) const {
+    ULONG process_id {};
+    HANDLE copy {};
+    if (GetNamedPipeServerProcessId(pipe_, &process_id)) {
+      if (const auto process = OpenProcess(PROCESS_DUP_HANDLE, FALSE, process_id)) {
+        const auto source = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(handle));
+        const bool copied = DuplicateHandle(process, source, GetCurrentProcess(), &copy, 0, FALSE, DUPLICATE_SAME_ACCESS);
+        native_error = copied ? ERROR_SUCCESS : GetLastError();
+        CloseHandle(process);
+        return copied ? copy : nullptr;
+      }
+    }
+    native_error = GetLastError();
+    return nullptr;
+  }
+
   PipeStream::IoStatus PipeStream::transfer(
     const bool write,
     void *buffer,

@@ -33,6 +33,8 @@ namespace virtual_display::rds {
     bool write(std::span<const std::byte> frame, DWORD timeout_ms = 2000);
     // Unblocks every pending call. The peer sees the end when the last owner lets go.
     void close();
+    // Client end only: copies a handle out of the server's process, or returns null.
+    HANDLE duplicate_from_server(std::uint64_t handle, DWORD &native_error) const;
 
   private:
     enum class IoStatus {

@@ -24,6 +24,8 @@ namespace virtual_display::driver {
 
     [[nodiscard]] bool valid() const;
     void cancel_pending_io() const;
+    // Gives up the device handle; the transport is unusable afterwards.
+    [[nodiscard]] HANDLE release();
 
     bool ioctl(
       std::uint32_t ioctl_code,
@@ -59,7 +61,8 @@ namespace virtual_display::driver {
   std::vector<WindowsControlDeviceInfo> enumerate_control_devices(std::uint32_t *native_error = nullptr);
   WindowsControlOpenResult open_first_control_device();
   // Opens the display device Windows created for one remote session. The device appears
-  // some time after the session does, so ERROR_FILE_NOT_FOUND is a reason to retry.
+  // some time after the session does, so ERROR_FILE_NOT_FOUND is a reason to retry. Windows
+  // hides it from processes that run neither in that session nor in session 0.
   WindowsControlOpenResult open_remote_session_device(std::uint32_t session_id);
 }  // namespace virtual_display::driver
 

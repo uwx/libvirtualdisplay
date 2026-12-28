@@ -101,6 +101,26 @@ TEST(RdsPipeStream, CarriesFramesTimesOutAndSeesThePeerLeave) {
   EXPECT_EQ(server.read(message, 1000), rds::PipeStream::ReadStatus::Closed);
 }
 
+TEST(RdsPipeStream, ClientCopiesAHandleTheServerStillOwns) {
+  PipePair pipes;
+  ASSERT_NE(pipes.client, INVALID_HANDLE_VALUE);
+  rds::PipeStream server {pipes.server};
+  rds::PipeStream client {pipes.client};
+  const auto original = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  ASSERT_NE(original, nullptr);
+
+  DWORD error = 0;
+  const auto copy = client.duplicate_from_server(reinterpret_cast<std::uintptr_t>(original), error);
+  ASSERT_NE(copy, nullptr);
+  EXPECT_NE(copy, original);
+  CloseHandle(copy);
+  EXPECT_TRUE(SetEvent(original));
+  CloseHandle(original);
+
+  EXPECT_EQ(client.duplicate_from_server(0, error), nullptr);
+  EXPECT_NE(error, static_cast<DWORD>(ERROR_SUCCESS));
+}
+
 TEST(RdsPipeStream, CloseUnblocksAReaderAndMalformedInputEndsTheStream) {
   PipePair pipes;
   ASSERT_NE(pipes.client, INVALID_HANDLE_VALUE);

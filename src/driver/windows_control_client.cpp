@@ -148,6 +148,10 @@ namespace virtual_display::driver {
     return handle_ != INVALID_HANDLE_VALUE && handle_ != nullptr;
   }
 
+  HANDLE WindowsControlTransport::release() {
+    return std::exchange(handle_, invalid_handle());
+  }
+
   void WindowsControlTransport::cancel_pending_io() const {
     if (valid()) {
       (void) CancelIoEx(handle_, nullptr);

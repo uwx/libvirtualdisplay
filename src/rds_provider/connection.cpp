@@ -2,6 +2,7 @@
 #include "connection.h"
 
 #include "virtual_display/driver/device_identity.h"
+#include "virtual_display/driver/windows_control_client.h"
 
 namespace vibepollo::rds {
   namespace {
@@ -98,6 +99,9 @@ namespace vibepollo::rds {
 
   Connection::~Connection() {
     replace_driver_handle(nullptr);
+    if (offered_device_) {
+      CloseHandle(offered_device_);
+    }
     log(L"connection destroyed");
   }
 
@@ -134,6 +138,28 @@ namespace vibepollo::rds {
     } else if (message.type == wire::MessageType::Mouse) {
       input->mouse(message.as<wire::MouseMessage>());
     }
+  }
+
+  void Connection::open_device(const std::uint32_t request) {
+    // The host has copied the previous handle before it asks again.
+    if (offered_device_) {
+      CloseHandle(std::exchange(offered_device_, nullptr));
+    }
+    wire::DeviceMessage reply {};
+    reply.request = request;
+    {
+      std::lock_guard lock {mutex_};
+      reply.session_id = session_id_;
+    }
+    if (reply.session_id == 0xFFFFFFFF) {
+      reply.error = ERROR_FILE_NOT_FOUND;
+    } else if (auto device = virtual_display::driver::open_remote_session_device(reply.session_id); device.ok()) {
+      offered_device_ = device.transport->release();
+      reply.handle = reinterpret_cast<std::uintptr_t>(offered_device_);
+    } else {
+      reply.error = device.native_error;
+    }
+    (void) stream_->write(wire::encode(wire::MessageType::Device, reply));
   }
 
   void Connection::send(const wire::MessageType type, const std::uint32_t value) {
