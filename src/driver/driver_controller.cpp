@@ -692,10 +692,12 @@ namespace virtual_display::driver {
     descriptor.physical_width_mm = record.physical_width_mm;
     descriptor.physical_height_mm = record.physical_height_mm;
     descriptor.refresh_rate_millihz = record.refresh_rate_millihz;
+    descriptor.hdr_max_luminance_nits = record.hdr_max_luminance_nits;
     descriptor.edid = create_edid(edid_options_for_temporary_display(record));
     descriptor.retain_identity = record.retain_identity;
     descriptor.generation = record.generation;
     descriptor.requested_resolution_only = record.requested_resolution_only;
+    descriptor.hdr_requested = record.hdr_requested;
     return descriptor;
   }
 

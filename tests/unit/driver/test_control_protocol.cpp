@@ -106,7 +106,7 @@ TEST(VirtualDisplayDriverControlProtocol, ProtocolVersionStringFormatsConstants)
   // Behavioral replacement for the test that scraped README.md for the version prose: it
   // asserts the formatter that is the single source of truth for the dotted version, rather
   // than that a string happens to appear in a checked-in document.
-  EXPECT_EQ(vdd::protocol_version_string(), "3.9.0");
+  EXPECT_EQ(vdd::protocol_version_string(), "3.10.0");
 }
 
 TEST(VirtualDisplayDriverControlProtocol, WindowsGuidAdapterPreservesProtocolGuid) {
@@ -604,8 +604,24 @@ TEST(VirtualDisplayDriverControlProtocol, RequestedResolutionCatalogFlagKeepsExi
   EXPECT_EQ(sizeof(vdd::CreateTemporaryDisplayOwnedRequest), 128u);
   request.flags |= vdd::kCreateTemporaryDisplayFlagEphemeralIdentity;
   EXPECT_EQ(vdd::validate_create_temporary_display(request), vdd::ValidationError::None);
+  request.flags |= vdd::kCreateTemporaryDisplayFlagHdr;
+  EXPECT_EQ(vdd::validate_create_temporary_display(request), vdd::ValidationError::None);
   request.flags |= 0x80000000u;
   EXPECT_EQ(vdd::validate_create_temporary_display(request), vdd::ValidationError::InvalidFlags);
+}
+
+TEST(VirtualDisplayDriverControlProtocol, HdrTemporaryDisplayCapabilityRequiresCompatibleProducerVersion) {
+  vdd::ProtocolVersion version {};
+  EXPECT_TRUE(vdd::supports_temporary_display_hdr(version));
+  version.minor = 9;
+  EXPECT_FALSE(vdd::supports_temporary_display_hdr(version));
+  version.minor = 10;
+  EXPECT_TRUE(vdd::supports_temporary_display_hdr(version));
+  version.major += 1;
+  EXPECT_FALSE(vdd::supports_temporary_display_hdr(version));
+  version.major = vdd::kProtocolVersionMajor;
+  version.api_namespace = {};
+  EXPECT_FALSE(vdd::supports_temporary_display_hdr(version));
 }
 
 TEST(VirtualDisplayDriverControlProtocol, CatalogCapabilityRequiresCompatibleActualProducerVersion) {

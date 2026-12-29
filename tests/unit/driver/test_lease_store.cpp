@@ -94,6 +94,18 @@ TEST(VirtualDisplayDriverLeaseStore, CreatesTemporaryDisplayWithConnectorIndex) 
   EXPECT_EQ(record->display_name, "Sunshine Display");
 }
 
+TEST(VirtualDisplayDriverLeaseStore, PreservesHdrTemporaryDisplayRequest) {
+  vdd::DisplayStore store {2, 4};
+  const auto now = std::chrono::steady_clock::now();
+  auto request = make_create_request();
+  request.flags = vdd::kCreateTemporaryDisplayFlagHdr;
+
+  ASSERT_EQ(store.create_temporary_display(request, now).status.error, vdd::StoreError::None);
+  const auto record = store.find_temporary_display(200);
+  ASSERT_TRUE(record);
+  EXPECT_TRUE(record->hdr_requested);
+}
+
 TEST(VirtualDisplayDriverLeaseStore, ReclaimsOwnedDisplayWithoutChangingIdentity) {
   vdd::DisplayStore store {2, 4};
   const auto now = std::chrono::steady_clock::now();

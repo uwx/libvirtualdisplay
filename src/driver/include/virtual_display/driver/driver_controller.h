@@ -34,6 +34,7 @@ namespace virtual_display::driver {
     std::uint32_t physical_width_mm {};
     std::uint32_t physical_height_mm {};
     std::uint32_t refresh_rate_millihz {};
+    std::uint32_t hdr_max_luminance_nits {};
     std::array<std::byte, kEdidSize> edid {};
     bool retain_identity {true};
     // Store-record generation this descriptor was built from (0 = not
@@ -42,6 +43,7 @@ namespace virtual_display::driver {
     // lineage they were issued for.
     std::uint64_t generation {};
     bool requested_resolution_only {};
+    bool hdr_requested {};
   };
 
   class DisplayDriverBackend {

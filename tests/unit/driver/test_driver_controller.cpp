@@ -172,6 +172,18 @@ TEST(VirtualDisplayDriverController, CreateTemporaryDisplayArrivesBackendAndRetu
   EXPECT_TRUE(vdd::has_hdr_static_metadata(backend.arrived[0].edid));
 }
 
+TEST(VirtualDisplayDriverController, PropagatesHdrTemporaryDisplayRequestToBackend) {
+  FakeBackend backend;
+  auto controller = make_controller(backend);
+  auto request = make_create_request();
+  request.flags = vdd::kCreateTemporaryDisplayFlagHdr;
+
+  ASSERT_TRUE(controller.create_temporary_display(request, std::chrono::steady_clock::now()).status.ok());
+  ASSERT_EQ(backend.arrived.size(), 1u);
+  EXPECT_TRUE(backend.arrived[0].hdr_requested);
+  EXPECT_EQ(backend.arrived[0].hdr_max_luminance_nits, vdd::kDefaultHdrMaxLuminanceNits);
+}
+
 TEST(VirtualDisplayDriverController, ReclaimOwnedDisplayRenewsLeaseWithoutBackendOrIdentityChurn) {
   FakeBackend backend;
   auto controller = make_controller(backend);

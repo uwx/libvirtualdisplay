@@ -155,6 +155,7 @@ namespace {
     bool permanent {};
     bool arriving {};
     bool departing {};
+    bool display_config2_configured {};
     bool orphaned_late_arrival {};
     std::uint32_t assign_callbacks_in_flight {};
     std::uint32_t unassign_callbacks_in_flight {};
@@ -999,6 +1000,20 @@ namespace {
   bool runtime_hdr_supported() {
     return has_hdr_iddcx_ddi() &&
            vdd::supports_windows_hdr_toggle(vdd::hdr_output_capabilities());
+  }
+
+  // Remote sessions use the IddCx 1.10 HDR APIs only when every API the
+  // activation and swapchain paths call is present.
+  bool remote_hdr_supported() {
+    return runtime_hdr_supported() &&
+           IDD_IS_FIELD_AVAILABLE(IDD_CX_CLIENT_CONFIG, EvtIddCxParseMonitorDescription2) &&
+           IDD_IS_FIELD_AVAILABLE(IDD_CX_CLIENT_CONFIG, EvtIddCxMonitorQueryTargetModes2) &&
+           IDD_IS_FIELD_AVAILABLE(IDD_CX_CLIENT_CONFIG, EvtIddCxAdapterCommitModes2) &&
+           IDD_IS_FIELD_AVAILABLE(IDD_CX_CLIENT_CONFIG, EvtIddCxMonitorSetDefaultHdrMetaData) &&
+           IDD_IS_FUNCTION_AVAILABLE(IddCxSwapChainReleaseAndAcquireBuffer2) &&
+           IDD_IS_FUNCTION_AVAILABLE(IddCxSwapChainReportFrameStatistics) &&
+           IDD_IS_FUNCTION_AVAILABLE(IddCxAdapterDisplayConfigUpdate2) &&
+           IDD_IS_FUNCTION_AVAILABLE(IddCxMonitorUpdateModes2);
   }
 
   vdd::DisplayDescriptor make_permanent_descriptor(
@@ -2003,13 +2018,15 @@ namespace {
     SwapChainProcessor(IDDCX_SWAPCHAIN swapchain, HANDLE next_surface_available,
                        const std::uint64_t display_id, const std::uint64_t display_generation,
                        FrameRingSnapshotProvider frame_ring_snapshot_provider,
-                       const bool republish_idle_frame):
+                       const bool republish_idle_frame,
+                       const bool report_frame_statistics):
         swapchain_ {swapchain},
         next_surface_available_ {next_surface_available},
         display_id_ {display_id},
         display_generation_ {display_generation},
         frame_ring_snapshot_provider_ {std::move(frame_ring_snapshot_provider)},
         republish_idle_frame_ {republish_idle_frame},
+        report_frame_statistics_ {report_frame_statistics},
         referenced_swapchain_ {reinterpret_cast<WDFOBJECT>(swapchain)} {
       if (referenced_swapchain_) {
         WdfObjectReference(referenced_swapchain_);
@@ -2398,6 +2415,9 @@ namespace {
         for (;;) {
           IDXGIResource *surface_ptr = nullptr;
           HRESULT acquire_result = E_FAIL;
+          LARGE_INTEGER acquire_qpc {};
+          UINT presentation_frame_number {};
+          bool acquired_metadata = false;
           if (IDD_IS_FUNCTION_AVAILABLE(IddCxSwapChainReleaseAndAcquireBuffer2)) {
             IDARG_IN_RELEASEANDACQUIREBUFFER2 input {};
             input.Size = sizeof(input);
@@ -2405,6 +2425,11 @@ namespace {
             acquired.MetaData.Size = sizeof(acquired.MetaData);
             acquire_result = IddCxSwapChainReleaseAndAcquireBuffer2(swapchain_, &input, &acquired);
             surface_ptr = acquired.MetaData.pSurface;
+            if (SUCCEEDED(acquire_result)) {
+              QueryPerformanceCounter(&acquire_qpc);
+              presentation_frame_number = acquired.MetaData.PresentationFrameNumber;
+              acquired_metadata = true;
+            }
           } else {
             IDARG_OUT_RELEASEANDACQUIREBUFFER acquired {};
             acquire_result = IddCxSwapChainReleaseAndAcquireBuffer(swapchain_, &acquired);
@@ -2452,6 +2477,10 @@ namespace {
 
           Microsoft::WRL::ComPtr<IDXGIResource> surface;
           surface.Attach(surface_ptr);
+          record_frame_size(surface.Get());
+          LARGE_INTEGER send_start {};
+          LARGE_INTEGER send_stop {};
+          QueryPerformanceCounter(&send_start);
 #if defined(VDD_ENABLE_FRAME_TRANSPORT)
           record_frame_transport_surface_mode(surface.Get(), render_adapter_luid);
           if (republish_idle_frame_) {
@@ -2462,6 +2491,7 @@ namespace {
             return;
           }
 #endif
+          QueryPerformanceCounter(&send_stop);
           // Drop the acquired surface before reporting the frame complete so
           // IddCx can reclaim the buffer during unassign/departure.
           surface.Reset();
@@ -2495,6 +2525,12 @@ namespace {
             );
             delete_swapchain();
             return;
+          }
+          if (acquired_metadata) {
+            report_frame_statistics(
+              presentation_frame_number, acquire_qpc.QuadPart,
+              send_start.QuadPart, send_stop.QuadPart
+            );
           }
 
           if (stop_requested_.load(std::memory_order_acquire)) {
@@ -2632,12 +2668,72 @@ namespace {
     }
 #endif
 
+    void record_frame_size(IDXGIResource *surface) {
+      if (!report_frame_statistics_ || !surface) {
+        return;
+      }
+      Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+      if (FAILED(surface->QueryInterface(IID_PPV_ARGS(&texture)))) {
+        return;
+      }
+      D3D11_TEXTURE2D_DESC desc {};
+      texture->GetDesc(&desc);
+      frame_pixels_ = desc.Width * desc.Height;
+      frame_bytes_ = frame_pixels_ * (desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8u : 4u);
+    }
+
+    void report_frame_statistics(
+      const UINT frame_number,
+      const UINT64 acquire_qpc,
+      const UINT64 send_start,
+      const UINT64 send_stop
+    ) {
+      if (!report_frame_statistics_ || !IDD_IS_FUNCTION_AVAILABLE(IddCxSwapChainReportFrameStatistics)) {
+        return;
+      }
+      IDDCX_FRAME_STATISTICS_STEP steps[2] {};
+      steps[0].Size = sizeof(steps[0]);
+      steps[0].Type = IDDCX_FRAME_STATISTICS_STEP_TYPE_DRIVER_DEFINED_START_INTERVAL_1;
+      steps[0].QpcTime = send_start;
+      steps[1].Size = sizeof(steps[1]);
+      steps[1].Type = IDDCX_FRAME_STATISTICS_STEP_TYPE_DRIVER_DEFINED_END_INTERVAL_1;
+      steps[1].QpcTime = send_stop;
+
+      IDARG_IN_REPORTFRAMESTATISTICS input {};
+      auto &stats = input.FrameStatistics;
+      stats.Size = sizeof(stats);
+      stats.PresentationFrameNumber = frame_number;
+      stats.FrameStatus = IDDCX_FRAME_STATUS_COMPLETED;
+      stats.FrameSliceTotal = 1;
+      stats.CurrentSlice = 0;
+      stats.FrameAcquireQpcTime = acquire_qpc;
+      stats.FrameProcessingStepsCount = 2;
+      stats.pFrameProcessingStep = steps;
+      stats.SendStartQpcTime = send_start;
+      stats.SendStopQpcTime = send_stop;
+      stats.ProcessedPixelCount = frame_pixels_;
+      stats.FrameSizeInBytes = frame_bytes_ ? frame_bytes_ : 1;
+      const NTSTATUS status = IddCxSwapChainReportFrameStatistics(swapchain_, &input);
+      if (!NT_SUCCESS(status) && !frame_statistics_failed_) {
+        frame_statistics_failed_ = true;
+        TraceLoggingWrite(
+          g_trace_provider,
+          "SwapChainReportFrameStatisticsFailed",
+          TraceLoggingInt32(status, "Status")
+        );
+      }
+    }
+
     IDDCX_SWAPCHAIN swapchain_ {};
     HANDLE next_surface_available_ {};
     std::uint64_t display_id_ {};
     std::uint64_t display_generation_ {};
     FrameRingSnapshotProvider frame_ring_snapshot_provider_ {};
     bool republish_idle_frame_ {};
+    bool report_frame_statistics_ {};
+    UINT frame_pixels_ {};
+    UINT frame_bytes_ {};
+    bool frame_statistics_failed_ {};
     HANDLE stop_event_ {};
     std::atomic<bool> stop_requested_ {false};
     std::thread worker_ {};
@@ -2986,6 +3082,9 @@ namespace {
         caps.Flags = IDDCX_ADAPTER_FLAGS_REMOTE_SESSION_DRIVER | IDDCX_ADAPTER_FLAGS_USE_SMALLEST_MODE;
         if (has_hdr_iddcx_ddi()) {
           caps.Flags |= IDDCX_ADAPTER_FLAGS_REMOTE_ALL_TARGET_MODES_MONITOR_COMPATIBLE;
+          if (remote_hdr_supported()) {
+            caps.Flags |= IDDCX_ADAPTER_FLAGS_CAN_PROCESS_FP16;
+          }
         }
         caps.MaxMonitorsSupported = 1;
       }
@@ -3865,6 +3964,9 @@ namespace {
         monitor_info.MonitorDescription.pData = record.descriptor.edid.data();
       }
 
+      if (remote_session_) {
+        remote_hdr_requested_.store(descriptor.hdr_requested && remote_hdr_supported(), std::memory_order_release);
+      }
       IDARG_IN_MONITORCREATE create_args {};
       create_args.ObjectAttributes = &monitor_attributes;
       create_args.pMonitorInfo = &monitor_info;
@@ -4036,29 +4138,116 @@ namespace {
       const vdd::DisplayDescriptor &descriptor
     ) {
       const auto refresh = vdd::windows_driver_signal_frequencies(mode_shape_from_descriptor(descriptor)).vertical;
-      IDDCX_DISPLAYCONFIGPATH path {};
-      path.Size = sizeof(path);
-      path.MonitorObject = monitor;
-      path.Resolution = {descriptor.width, descriptor.height};
-      path.Rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
-      path.RefreshRate = {refresh.numerator, refresh.denominator};
-      path.VSyncFreqDivider = 1;
-      path.MonitorScaleFactor = 100;
-      IDARG_IN_ADAPTERDISPLAYCONFIGUPDATE update {};
-      update.PathCount = 1;
-      update.pPaths = &path;
-
       const auto retired = [&]() {
         const auto record = find_current_monitor_locked(descriptor.display_id, monitor);
         return shutting_down_ || record == monitors_.end() || record->second.departing;
       };
+      const auto use_hdr_api = remote_hdr_supported();
       for (std::uint32_t attempt = 0;; ++attempt) {
+        bool first_config = false;
         {
           std::unique_lock lock {mutex_};
           if (attempt == 0 ? retired() : departure_cv_.wait_for(lock, std::chrono::seconds(attempt), retired)) {
             return;
           }
+          if (const auto record = find_current_monitor_locked(descriptor.display_id, monitor);
+              record != monitors_.end()) {
+            first_config = !record->second.display_config2_configured;
+          }
         }
+
+        if (use_hdr_api) {
+          struct config_attempt_t {
+            bool hdr;
+            IDDCX_DISPLAYCONFIG_MONITOR_COLORMODE color_mode;
+          };
+          const config_attempt_t attempts[] {
+            {true, IDDCX_DISPLAYCONFIG_MONITOR_COLORMODE_HDR10},
+            {false, IDDCX_DISPLAYCONFIG_MONITOR_COLORMODE_SDR},
+          };
+          const auto first_attempt = descriptor.hdr_requested ? 0u : 1u;
+          for (std::uint32_t index = first_attempt; index < 2; ++index) {
+            const auto &choice = attempts[index];
+            IDDCX_DISPLAYCONFIGPATH2 path {};
+            path.Size = sizeof(path);
+            path.Flags = IDDCX_DISPLAYCONFIGPATH2_FLAGS_MODE_VALID |
+                         IDDCX_DISPLAYCONFIGPATH2_FLAGS_MONITOR_SCALE_FACTOR_VALID;
+            if (first_config) {
+              path.Flags |= IDDCX_DISPLAYCONFIGPATH2_FLAGS_MONITOR_PHYSICAL_SIZE_VALID;
+            }
+            path.MonitorObject = monitor;
+            path.Mode.Position = {0, 0};
+            path.Mode.Resolution = {descriptor.width, descriptor.height};
+            path.Mode.Rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
+            path.Mode.RefreshRate = {refresh.numerator, refresh.denominator};
+            path.Mode.VSyncFreqDivider = 1;
+            path.Mode.MonitorColorMode = choice.color_mode;
+            path.MonitorScaleFactor = 100;
+            if (first_config) {
+              path.MonitorPhysicalSize = {descriptor.physical_width_mm, descriptor.physical_height_mm};
+            }
+            if (choice.hdr) {
+              path.Flags |= IDDCX_DISPLAYCONFIGPATH2_FLAGS_MONITOR_COLORIMETRY_VALID |
+                            IDDCX_DISPLAYCONFIGPATH2_FLAGS_MONITOR_SDRWHITELEVEL_VALID;
+              path.MonitorSdrWhiteLevel = 200;
+              auto &color = path.MonitorColorimetry;
+              // BT.2020 primaries and D65 white point in 10-bit coordinates.
+              color.RedPoint = {725, 299};
+              color.GreenPoint = {174, 816};
+              color.BluePoint = {134, 47};
+              color.WhitePoint = {320, 337};
+              const auto peak_nits = descriptor.hdr_max_luminance_nits ?
+                                       descriptor.hdr_max_luminance_nits :
+                                       vdd::kDefaultHdrMaxLuminanceNits;
+              color.MaxLuminance = peak_nits * 10000u;
+              color.MaxFullFrameLuminance = (std::min)(peak_nits, 600u) * 10000u;
+              color.MinLuminance = 50;
+              populate_rgb_wire_bits(color.BitsPerComponent, preferred_rgb_bits_per_component());
+              color.Flags = IDDCX_DISPLAYCONFIG_MONITOR_COLORIMETRY_FLAGS_BT2020RGB |
+                            IDDCX_DISPLAYCONFIG_MONITOR_COLORIMETRY_FLAGS_ST2084;
+            }
+            IDARG_IN_ADAPTERDISPLAYCONFIGUPDATE2 update {};
+            update.PathCount = 1;
+            update.pPaths = &path;
+            const HRESULT last_hr = IddCxAdapterDisplayConfigUpdate2(adapter, &update);
+            TraceLoggingWrite(
+              g_trace_provider,
+              "RemoteDisplayConfigUpdate2",
+              TraceLoggingUInt64(descriptor.display_id, "DisplayId"),
+              TraceLoggingUInt32(attempt, "Attempt"),
+              TraceLoggingBool(choice.hdr, "Hdr"),
+              TraceLoggingUInt32(static_cast<std::uint32_t>(path.Flags), "Flags"),
+              TraceLoggingInt32(last_hr, "Status")
+            );
+            if (SUCCEEDED(last_hr)) {
+              std::lock_guard lock {mutex_};
+              if (const auto record = find_current_monitor_locked(descriptor.display_id, monitor);
+                  record != monitors_.end()) {
+                record->second.display_config2_configured = true;
+              }
+              return;
+            }
+            if (!choice.hdr) {
+              break;
+            }
+          }
+          if (attempt == kRemoteDisplayConfigRetries) {
+            break;
+          }
+          continue;
+        }
+
+        IDDCX_DISPLAYCONFIGPATH path {};
+        path.Size = sizeof(path);
+        path.MonitorObject = monitor;
+        path.Resolution = {descriptor.width, descriptor.height};
+        path.Rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
+        path.RefreshRate = {refresh.numerator, refresh.denominator};
+        path.VSyncFreqDivider = 1;
+        path.MonitorScaleFactor = 100;
+        IDARG_IN_ADAPTERDISPLAYCONFIGUPDATE update {};
+        update.PathCount = 1;
+        update.pPaths = &path;
         const auto status = IddCxAdapterDisplayConfigUpdate(adapter, &update);
         TraceLoggingWrite(
           g_trace_provider,
@@ -4375,9 +4564,13 @@ namespace {
 
       std::unique_ptr<SwapChainProcessor> processor;
       try {
+        const bool report_frame_statistics = remote_session_ ?
+          remote_hdr_supported() :
+          (has_hdr_iddcx_ddi() && vdd::hdr_output_capabilities().fp16_swapchain);
         processor = std::make_unique<SwapChainProcessor>(
           args->hSwapChain, args->hNextSurfaceAvailable, context->display_id,
-          context->display_generation, frame_ring_snapshot_provider_, remote_session_
+          context->display_generation, frame_ring_snapshot_provider_, remote_session_,
+          report_frame_statistics
         );
       } catch (...) {
         return STATUS_GRAPHICS_INDIRECT_DISPLAY_ABANDON_SWAPCHAIN;
@@ -4667,7 +4860,18 @@ namespace {
           return STATUS_INVALID_PARAMETER;
         }
         auto mode = make_target_mode2(requested_shape->preferred);
-        populate_rgb_wire_bits(mode.BitsPerComponent, IDDCX_BITS_PER_COMPONENT_8);
+        bool hdr_requested = remote_hdr_requested_.load(std::memory_order_acquire);
+        if (const auto *context = GetMonitorContext(monitor); context && context->backend) {
+          std::lock_guard lock {mutex_};
+          if (const auto record = find_current_monitor_locked(context->display_id, monitor);
+              record != monitors_.end()) {
+            hdr_requested = record->second.descriptor.hdr_requested && remote_hdr_supported();
+          }
+        }
+        populate_rgb_wire_bits(
+          mode.BitsPerComponent,
+          hdr_requested ? preferred_rgb_bits_per_component() : IDDCX_BITS_PER_COMPONENT_8
+        );
         return write_single_mode(
           input->TargetModeBufferInputCount, input->pTargetModes, output->TargetModeBufferOutputCount, mode
         );
@@ -4724,6 +4928,7 @@ namespace {
     WDFDRIVER driver_ {};
     WDFDEVICE device_ {};
     const bool remote_session_ {};
+    std::atomic<bool> remote_hdr_requested_ {};
     IDDCX_ADAPTER adapter_ {};
     LUID preferred_render_adapter_luid_ {};
     FrameRingSnapshotProvider frame_ring_snapshot_provider_ {};
@@ -5395,19 +5600,27 @@ NTSTATUS SunshineEvtMonitorGetPhysicalSize(IDDCX_MONITOR monitor, IDARG_OUT_MONI
   return context->backend.load()->get_physical_size(monitor, output);
 }
 
-NTSTATUS SunshineEvtRemoteAdapterQueryTargetInfo(
-  IDDCX_ADAPTER,
-  IDARG_IN_QUERYTARGET_INFO *,
-  IDARG_OUT_QUERYTARGET_INFO *output
-) {
-  if (!output) {
-    return STATUS_INVALID_PARAMETER;
-  }
+  NTSTATUS SunshineEvtRemoteAdapterQueryTargetInfo(
+    IDDCX_ADAPTER,
+    IDARG_IN_QUERYTARGET_INFO *,
+    IDARG_OUT_QUERYTARGET_INFO *output
+  ) {
+    if (!output) {
+      return STATUS_INVALID_PARAMETER;
+    }
 
-  output->TargetCaps = IDDCX_TARGET_CAPS_NONE;
-  populate_rgb_wire_bits(output->DitheringSupport, IDDCX_BITS_PER_COMPONENT_NONE);
-  return STATUS_SUCCESS;
-}
+    if (remote_hdr_supported()) {
+      output->TargetCaps = static_cast<IDDCX_TARGET_CAPS>(
+        static_cast<UINT>(IDDCX_TARGET_CAPS_HIGH_COLOR_SPACE) |
+        static_cast<UINT>(IDDCX_TARGET_CAPS_WIDE_COLOR_SPACE)
+      );
+      populate_rgb_wire_bits(output->DitheringSupport, IDDCX_BITS_PER_COMPONENT_10);
+    } else {
+      output->TargetCaps = IDDCX_TARGET_CAPS_NONE;
+      populate_rgb_wire_bits(output->DitheringSupport, IDDCX_BITS_PER_COMPONENT_NONE);
+    }
+    return STATUS_SUCCESS;
+  }
 
 NTSTATUS SunshineEvtAdapterQueryTargetInfo(
   IDDCX_ADAPTER,

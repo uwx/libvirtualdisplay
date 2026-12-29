@@ -236,7 +236,8 @@ namespace virtual_display::driver {
         next_temporary_display_generation_++,
         false,
         validated.request.hdr_max_luminance_nits,
-        (validated.request.flags & kCreateTemporaryDisplayFlagRequestedResolutionOnly) != 0
+        (validated.request.flags & kCreateTemporaryDisplayFlagRequestedResolutionOnly) != 0,
+        (validated.request.flags & kCreateTemporaryDisplayFlagHdr) != 0
       }
     );
 

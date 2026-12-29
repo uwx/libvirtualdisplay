@@ -42,7 +42,7 @@ namespace virtual_display::driver {
   };
 
   inline constexpr std::uint16_t kProtocolVersionMajor = 3;
-  inline constexpr std::uint16_t kProtocolVersionMinor = 9;
+  inline constexpr std::uint16_t kProtocolVersionMinor = 10;
   inline constexpr std::uint16_t kProtocolVersionPatch = 0;
   inline constexpr std::uint16_t kMinimumCompatibleProtocolVersionMinor = 6;
 
@@ -70,9 +70,13 @@ namespace virtual_display::driver {
   // Windows producer 3.8+: keep only the requested width/height in the catalog.
   // This is immutable for the temporary display lifetime; zero preserves defaults.
   inline constexpr std::uint32_t kCreateTemporaryDisplayFlagRequestedResolutionOnly = 0x00000002u;
+  // Windows producer 3.10+: request an HDR10 display for a remote session.
+  // Without it, remote sessions remain SDR.
+  inline constexpr std::uint32_t kCreateTemporaryDisplayFlagHdr = 0x00000004u;
   inline constexpr std::uint32_t kCreateTemporaryDisplayKnownFlags =
     kCreateTemporaryDisplayFlagEphemeralIdentity |
-    kCreateTemporaryDisplayFlagRequestedResolutionOnly;
+    kCreateTemporaryDisplayFlagRequestedResolutionOnly |
+    kCreateTemporaryDisplayFlagHdr;
   inline constexpr std::uint32_t kPermanentDisplayCountKnownFlags = 0;
   inline constexpr std::uint32_t kMaxDisplayStateEntries = 16;
   inline constexpr std::uint32_t kDisplayStateKindPermanent = 1;
@@ -198,6 +202,11 @@ namespace virtual_display::driver {
   inline constexpr bool supports_requested_resolution_catalog(const ProtocolVersion &version) {
     return version.api_namespace == kApiNamespaceGuid &&
            version.major == kProtocolVersionMajor && version.minor >= 8;
+  }
+
+  inline constexpr bool supports_temporary_display_hdr(const ProtocolVersion &version) {
+    return version.api_namespace == kApiNamespaceGuid &&
+           version.major == kProtocolVersionMajor && version.minor >= 10;
   }
 
   struct AdapterLuid {
